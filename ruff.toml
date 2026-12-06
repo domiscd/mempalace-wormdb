@@ -1,0 +1,19 @@
+# The same rules MemPalace lints its own Python with.
+line-length = 100
+target-version = "py310"
+extend-exclude = ["deps"]
+
+[lint]
+select = ["E", "F", "W", "C901", "I", "RUF100", "B", "RET", "ERA"]
+ignore = ["E501", "RET501", "RET503", "B905"]
+external = ["A002", "ARG001", "ARG002", "BLE001", "S310"]
+
+[lint.isort]
+known-first-party = ["mempalace"]
+combine-as-imports = true
+
+[lint.mccabe]
+max-complexity = 25
+
+[format]
+quote-style = "double"

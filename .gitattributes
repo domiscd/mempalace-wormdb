@@ -1,0 +1,3 @@
+# LF everywhere, whatever core.autocrlf says: `zig fmt --check` reports a CRLF
+# file as unformatted.
+* text=auto eol=lf

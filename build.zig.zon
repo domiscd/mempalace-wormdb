@@ -1,0 +1,12 @@
+.{
+    .name = .mempalace_wormdb,
+    .version = "0.0.1",
+    .fingerprint = 0xfdef7e753716d676,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        // The WormDB engine: a git submodule, pinned to the commit this domain
+        // is built and tested against (see README, "The engine").
+        .wormdb = .{ .path = "deps/wormdb" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "deps/wormdb" },
+}

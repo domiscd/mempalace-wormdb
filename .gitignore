@@ -1,0 +1,13 @@
+# Zig
+.zig-cache/
+zig-out/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Benchmark runs (the summaries worth keeping are in results/)
+/bench_runs/
