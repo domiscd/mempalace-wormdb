@@ -874,13 +874,14 @@ def test_domain_restart_keeps_no_second_copy_of_the_vectors(tmp_path):
     if not index.get("wal_checkpoint") or "own_vectors" not in index:
         first.close()
         pytest.skip("this server was built against WormDB without the snapshot changes")
+    stable = bool(index.get("stable_writes"))
     rng = random.Random(5)
     big = "x" * 4096
     ids = [f"d{i}" for i in range(3000)]  # about 12 MiB of log: long enough to be folded
     vectors = [[rng.randint(-8, 8) + 0.5 for _ in range(4)] for _ in ids]
     for lo in range(0, len(ids), 500):
         col.add(ids=ids[lo : lo + 500], documents=[big] * 500, embeddings=vectors[lo : lo + 500])
-    assert col.maintenance_state()["index"]["own_vectors"] == 3000
+    assert col.maintenance_state()["index"]["own_vectors"] == (0 if stable else 3000)
     asked = [vectors[7], vectors[1500], [0.25, -3.0, 1.5, 2.0]]
     include = ["distances", "embeddings"]
     before = col.query(query_embeddings=asked, n_results=25, include=include)
@@ -898,12 +899,13 @@ def test_domain_restart_keeps_no_second_copy_of_the_vectors(tmp_path):
         assert after.embeddings == before.embeddings
         assert col.get(ids=["d2999"], include=["embeddings"]).embeddings == [vectors[2999]]
 
-        # New metadata leaves a vector where it is; a new vector is a copy.
+        # New metadata leaves a vector where it is; a new vector borrows the
+        # store's immutable live slab when `stable_writes` is enabled, or copies.
         col.update(ids=["d9"], metadatas=[{"wing": "w"}])
         assert col.maintenance_state()["index"]["own_vectors"] == 0
         col.upsert(ids=["d7"], documents=["again"], embeddings=[[100.5, 0.5, 0.5, 0.5]])
         col.update(ids=["d8"], embeddings=[[0.5, 100.5, 0.5, 0.5]])
-        assert col.maintenance_state()["index"]["own_vectors"] == 2
+        assert col.maintenance_state()["index"]["own_vectors"] == (0 if stable else 2)
         got = col.get(ids=["d7", "d8", "d9"], include=["embeddings", "metadatas"])
         assert got.embeddings == [[100.5, 0.5, 0.5, 0.5], [0.5, 100.5, 0.5, 0.5], vectors[9]]
         assert got.metadatas[2] == {"wing": "w"}
@@ -1028,7 +1030,8 @@ def test_domain_close_folds_a_log_that_is_long_against_the_snapshot(tmp_path, mo
     backend = mw.WormWireBackend()
     col = _col(backend, tmp_path, create=False)
     assert col.count() == 13300
-    assert col.maintenance_state()["index"]["own_vectors"] == 300
+    st = col.maintenance_state()["index"]
+    assert st["own_vectors"] == (0 if st.get("stable_writes") else 300)
     _fill(col, 13300, 200)
     assert col.maintenance_state()["wal_bytes"] > floor
     server = col._link.proc

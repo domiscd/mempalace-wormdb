@@ -39,6 +39,7 @@ const kernel = @import("kernel.zig");
 const lexicon = @import("lexicon.zig");
 pub const pool = @import("pool.zig");
 const stamp = @import("stamp.zig");
+const subspace = @import("subspace.zig");
 
 const Ctx = wormdb.procedures.context.Ctx;
 const dom = wormdb.procedures.domain;
@@ -193,11 +194,85 @@ const Emitter = struct {
     fn row(self: *Emitter, idx: usize, known_doc: ?[]const u8) !void {
         const r = &self.col.rows.items[idx];
         try self.w.blob(r.id());
-        if (self.flags & INC_META != 0) try self.w.blob(r.meta());
-        if (self.flags & INC_DOCS != 0) try self.w.blob(known_doc orelse try self.docs.read(r.id()));
+        if (self.flags & INC_META != 0) try self.w.blob(self.col.rowMeta(idx));
+        if (self.flags & INC_DOCS != 0) try self.w.blob(known_doc orelse self.col.rowDoc(idx) orelse try self.docs.read(r.id()));
+        if (self.flags & INC_EMB != 0) try self.w.floats(self.col.vector(idx));
+    }
+
+    /// Write `[blob id][f32 val]` followed by included parts in one pass (no memmove).
+    fn rowWithFloat(self: *Emitter, idx: usize, val: f32, known_doc: ?[]const u8) !void {
+        const r = &self.col.rows.items[idx];
+        try self.w.blob(r.id());
+        try self.w.int(u32, @bitCast(val));
+        if (self.flags & INC_META != 0) try self.w.blob(self.col.rowMeta(idx));
+        if (self.flags & INC_DOCS != 0) try self.w.blob(known_doc orelse self.col.rowDoc(idx) orelse try self.docs.read(r.id()));
         if (self.flags & INC_EMB != 0) try self.w.floats(self.col.vector(idx));
     }
 };
+
+/// Fast SIMD two-byte (first + last byte) substring search over raw document bytes.
+fn simdContains(hay: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > hay.len) return false;
+    if (needle.len == 1) return std.mem.indexOfScalar(u8, hay, needle[0]) != null;
+
+    const first = needle[0];
+    const last = needle[needle.len - 1];
+    const span = needle.len - 1;
+    const limit = hay.len - span;
+    const V = @Vector(32, u8);
+    const v_first: V = @splat(first);
+    const v_last: V = @splat(last);
+    var i: usize = 0;
+    while (i + 32 <= limit) : (i += 32) {
+        const a: V = hay[i..][0..32].*;
+        const b: V = hay[i + span ..][0..32].*;
+        var mask: u32 = @bitCast(@select(bool, a == v_first, b == v_last, @as(@Vector(32, bool), @splat(false))));
+        while (mask != 0) : (mask &= mask - 1) {
+            const off = i + @ctz(mask);
+            if (needle.len == 2 or std.mem.eql(u8, hay[off + 1 .. off + span], needle[1..span])) return true;
+        }
+    }
+    while (i < limit) : (i += 1) {
+        if (hay[i] == first and hay[i + span] == last) {
+            if (needle.len == 2 or std.mem.eql(u8, hay[i + 1 .. i + span], needle[1..span])) return true;
+        }
+    }
+    return false;
+}
+
+/// Evaluate a `where_document` node using SIMD substring search.
+fn matchesDocFast(node: *const filter.Node, doc: []const u8) bool {
+    return switch (node.*) {
+        .never => false,
+        .doc_contains => |needle| simdContains(doc, needle),
+        .all => |kids| for (kids) |*k| {
+            if (!matchesDocFast(k, doc)) break false;
+        } else true,
+        .any => |kids| for (kids) |*k| {
+            if (matchesDocFast(k, doc)) break true;
+        } else false,
+        .cmp => true,
+    };
+}
+
+/// Extract a required `$contains` needle (at root or inside top-level `$and`)
+/// for exact lexical posting-list pre-filtering.
+fn extractRequiredNeedle(node: *const filter.Node) ?[]const u8 {
+    return switch (node.*) {
+        .doc_contains => |needle| needle,
+        .all => |kids| blk: {
+            var best: ?[]const u8 = null;
+            for (kids) |*k| {
+                if (extractRequiredNeedle(k)) |n| {
+                    if (best == null or n.len > best.?.len) best = n;
+                }
+            }
+            break :blk best;
+        },
+        else => null,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // mp_open <ns> <create 0|1>  ->  [u32 dim][u64 count]
@@ -310,7 +385,7 @@ fn upsertLocked(ctx: *Ctx) !Ctx.Result {
             seq = col.seqFor(it.id);
             seen.putAssumeCapacity(it.id, seq);
         }
-        it.built = col.build(a, it.id, it.meta, seq, it.vec) catch |e| switch (e) {
+        it.built = col.build(a, it.id, it.meta, seq, if (index.stable_writes) null else it.vec, index.stable_writes) catch |e| switch (e) {
             error.BadMetadata => return failf(ctx, "bad_metadata: metadata of {s} is not a JSON object", .{it.id}),
             else => return e,
         };
@@ -323,12 +398,30 @@ fn upsertLocked(ctx: *Ctx) !Ctx.Result {
         col.dim = dim;
     }
     try col.reserve(n);
-    var record: std.ArrayListUnmanaged(u8) = .empty;
+    var record: std.ArrayList(u8) = .empty;
     var words: lexicon.Scratch = .{};
     var key_buf: [index.MAX_KEY_LEN]u8 = undefined;
     for (items) |*it| {
+        if (std.mem.startsWith(u8, it.doc, "\x01mpesc:")) col.has_escaped_docs = true;
         try index.writeRecord(&record, a, it.built.row.seq, it.vec, it.meta, it.doc);
-        try ctx.setDurable(try index.recordKey(&key_buf, col.ns, it.id), record.items);
+        if (comptime index.stable_writes) {
+            if (try ctx.setDurableStable(try index.recordKey(&key_buf, col.ns, it.id), record.items)) |stable| {
+                it.built.row.blob = stable.key[stable.key.len - it.id.len ..];
+                it.built.row.id_len = @intCast(it.id.len);
+                it.built.row.own_blob = false;
+                it.built.row.borrowed_rec = true;
+                it.built.borrowed_vec = index.decodeRecord(stable.value).?.vector;
+            } else {
+                const blob = try index.allocRowBlob(it.id, it.meta);
+                it.built.row.blob = blob;
+                it.built.row.id_len = @intCast(it.id.len);
+                it.built.row.own_blob = true;
+                it.built.row.borrowed_rec = false;
+                it.built.vec = try index.copyVector(it.vec);
+            }
+        } else {
+            try ctx.setDurable(try index.recordKey(&key_buf, col.ns, it.id), record.items);
+        }
         const idx = col.install(it.built);
         installed += 1;
         col.indexDocument(a, &words, idx, it.doc);
@@ -406,7 +499,7 @@ fn updateLocked(ctx: *Ctx) !Ctx.Result {
     if (!col.exists) return ctx.err("not_found");
 
     // Pass 1: the record each id that exists will hold. Nothing is written yet.
-    var changes: std.ArrayListUnmanaged(Change) = .empty;
+    var changes: std.ArrayList(Change) = .empty;
     try changes.ensureTotalCapacity(a, n);
     var installed: usize = 0;
     defer for (changes.items[installed..]) |*c| c.built.free();
@@ -419,24 +512,37 @@ fn updateLocked(ctx: *Ctx) !Ctx.Result {
         if (has_vec and dim != col.dim) {
             return failf(ctx, "dimension_mismatch: collection holds {d}-d embeddings, got {d}-d", .{ col.dim, dim });
         }
-        const stored = (try ctx.store.getValueDupe(try index.recordKey(&key_buf, col.ns, entry.id), a)) orelse
-            return failf(ctx, "internal: the record of {s} is missing from the store", .{entry.id});
-        const rec = index.decodeRecord(stored) orelse
-            return failf(ctx, "internal: the record of {s} is unreadable", .{entry.id});
-        const meta = if (has_meta) jsonmerge.merge(a, rec.meta, entry.meta) catch |e| switch (e) {
+        var old_meta: []const u8 = "";
+        var old_doc: []const u8 = "";
+        var old_vec: []align(1) const f32 = &.{};
+        if (col.rows.items[idx].borrowed_rec) {
+            old_meta = col.rowMeta(idx);
+            old_doc = col.rowDoc(idx).?;
+            old_vec = col.vector(idx);
+        } else {
+            const stored = (try ctx.store.getValueDupe(try index.recordKey(&key_buf, col.ns, entry.id), a)) orelse
+                return failf(ctx, "internal: the record of {s} is missing from the store", .{entry.id});
+            const rec = index.decodeRecord(stored) orelse
+                return failf(ctx, "internal: the record of {s} is unreadable", .{entry.id});
+            old_meta = rec.meta;
+            old_doc = rec.doc;
+            old_vec = rec.vector;
+        }
+        const meta = if (has_meta) jsonmerge.merge(a, old_meta, entry.meta) catch |e| switch (e) {
             error.BadMetadata => return failf(ctx, "bad_metadata: metadata of {s} is not a JSON object", .{entry.id}),
             else => return e,
-        } else rec.meta;
+        } else old_meta;
         var change = Change{
             .idx = idx,
             .id = entry.id,
             .meta = meta,
-            .doc = if (has_doc) entry.doc else rec.doc,
-            .vec = if (has_vec) entry.vec else rec.vector,
+            .doc = if (has_doc) entry.doc else old_doc,
+            .vec = if (has_vec) entry.vec else old_vec,
         };
-        // Only a new embedding gets a copy: a row whose vector stays keeps it
-        // where it is.
-        change.built = col.build(a, entry.id, meta, col.rows.items[idx].seq, if (has_vec) entry.vec else null) catch |e| switch (e) {
+        // Only a new embedding gets a copy (or borrows the store's immutable
+        // live slab when `stable_writes` is active): a row whose vector stays
+        // keeps it where it is.
+        change.built = col.build(a, entry.id, meta, col.rows.items[idx].seq, if (has_vec and !index.stable_writes) entry.vec else null, index.stable_writes) catch |e| switch (e) {
             error.BadMetadata => return failf(ctx, "bad_metadata: metadata of {s} is not a JSON object", .{entry.id}),
             else => return e,
         };
@@ -452,11 +558,30 @@ fn updateLocked(ctx: *Ctx) !Ctx.Result {
     }
 
     // Pass 2: one durable record per drawer, then its index entry in place.
-    var record: std.ArrayListUnmanaged(u8) = .empty;
+    var record: std.ArrayList(u8) = .empty;
     var words: lexicon.Scratch = .{};
     for (changes.items) |*c| {
+        if (std.mem.startsWith(u8, c.doc, "\x01mpesc:")) col.has_escaped_docs = true;
         try index.writeRecord(&record, a, c.built.row.seq, c.vec, c.meta, c.doc);
-        try ctx.setDurable(try index.recordKey(&key_buf, col.ns, c.id), record.items);
+        if (comptime index.stable_writes) {
+            if (try ctx.setDurableStable(try index.recordKey(&key_buf, col.ns, c.id), record.items)) |stable| {
+                c.built.row.blob = stable.key[stable.key.len - c.id.len ..];
+                c.built.row.id_len = @intCast(c.id.len);
+                c.built.row.own_blob = false;
+                c.built.row.borrowed_rec = true;
+                c.built.borrowed_vec = index.decodeRecord(stable.value).?.vector;
+                c.built.vec_changed = has_vec;
+            } else {
+                const blob = try index.allocRowBlob(c.id, c.meta);
+                c.built.row.blob = blob;
+                c.built.row.id_len = @intCast(c.id.len);
+                c.built.row.own_blob = true;
+                c.built.row.borrowed_rec = false;
+                if (has_vec) c.built.vec = try index.copyVector(c.vec);
+            }
+        } else {
+            try ctx.setDurable(try index.recordKey(&key_buf, col.ns, c.id), record.items);
+        }
         _ = col.install(c.built);
         installed += 1;
         if (has_doc) col.indexDocument(a, &words, c.idx, c.doc);
@@ -522,20 +647,148 @@ fn mpGet(ctx: *Ctx) anyerror!Ctx.Result {
         }
     } else {
         const mask = try whereMask(a, col, where);
-        var i = col.firstAfter(cursor);
-        while (i < rows.len) : (i += 1) {
-            if (mask) |m| {
-                if (m[i] == 0) continue;
+        // Exact lexical pre-filter for `$contains` when the lexical index is ready
+        // and no document uses `\x01mpesc:` escaping.
+        var lex_cands: ?[]const u32 = null;
+        if (where_doc) |*wd| {
+            if (col.lex.ready and !col.has_escaped_docs) {
+                if (extractRequiredNeedle(wd)) |needle| {
+                    lex_cands = try col.lex.candidateRowsForNeedle(a, needle);
+                }
             }
-            if (!rows[i].alive) continue;
-            if (page.full()) break;
-            if (!try page.take(&emit, i, null, where_doc, rows[i].seq)) break;
+        }
+        if (lex_cands) |cands| {
+            const first = col.firstAfter(cursor);
+            for (cands) |row_idx| {
+                const i: usize = row_idx;
+                if (i < first) continue;
+                if (mask) |m| {
+                    if (m[i] == 0) continue;
+                }
+                if (!rows[i].alive) continue;
+                if (page.full()) break;
+                if (!try page.take(&emit, i, null, where_doc, rows[i].seq)) break;
+            }
+        } else if (where_doc != null and rows.len - col.firstAfter(cursor) >= 8192 and pool.slots() > 1) {
+            // Parallel windowed `$contains` scan over immutable borrowed documents:
+            // fans out across cores while emitting matches in exact sequence order.
+            const wd = &where_doc.?;
+            var win_start = col.firstAfter(cursor);
+            var fallback = false;
+            var doc_scan = DocScan{
+                .col = col,
+                .mask = mask,
+                .wd = wd,
+            };
+            defer doc_scan.deinit();
+            while (win_start < rows.len and !page.full() and !page.more) {
+                const win_end = @min(win_start + DocScan.WIN_ROWS, rows.len);
+                const n_chunks = (win_end - win_start + DocScan.CHUNK_ROWS - 1) / DocScan.CHUNK_ROWS;
+                const need_rem: usize = @intCast(@min(
+                    @as(u64, DocScan.CHUNK_ROWS),
+                    (page.offset -| page.skipped) +| (page.limit -| page.emitted),
+                ));
+                doc_scan.reset(win_start, win_end, need_rem);
+                pool.run(&doc_scan, DocScan.part, n_chunks);
+                if (doc_scan.fallback.load(.monotonic) != 0) {
+                    fallback = true;
+                    break;
+                }
+                for (0..n_chunks) |ci| {
+                    for (doc_scan.matches[ci].items) |row_idx| {
+                        const r_idx: usize = row_idx;
+                        if (page.full()) break;
+                        if (!try page.takeKnown(&emit, r_idx, col.rowDoc(r_idx).?, rows[r_idx].seq)) break;
+                    }
+                    if (page.full() or page.more) break;
+                }
+                win_start = win_end;
+            }
+            if (fallback) {
+                var i = win_start;
+                while (i < rows.len) : (i += 1) {
+                    if (mask) |m| {
+                        if (m[i] == 0) continue;
+                    }
+                    if (!rows[i].alive) continue;
+                    if (page.full()) break;
+                    if (!try page.take(&emit, i, null, where_doc, rows[i].seq)) break;
+                }
+            }
+        } else {
+            var i = col.firstAfter(cursor);
+            while (i < rows.len) : (i += 1) {
+                if (mask) |m| {
+                    if (m[i] == 0) continue;
+                }
+                if (!rows[i].alive) continue;
+                if (page.full()) break;
+                if (!try page.take(&emit, i, null, where_doc, rows[i].seq)) break;
+            }
         }
     }
 
     w.patchInt(u32, 0, page.emitted);
     w.patchInt(u8, 4, @intFromBool(page.more));
     w.patchInt(u64, 5, page.next_cursor);
+    return .{ .value = w.slice() };
+}
+
+// ---------------------------------------------------------------------------
+// mp_meta_array <ns> <cursor> <where>
+//   -> [u32 n][u8 more][u64 next_cursor][u32 dim] followed by raw JSON array `[{...},...]`
+//
+// Fast bulk metadata transfer for `get_all_metadata`: emits one JSON array
+// directly from zero-copy row metadata so Python parses the whole page in a
+// single C `json.loads` call without per-row framing or a 100k Python loop.
+// ---------------------------------------------------------------------------
+fn mpMetaArray(ctx: *Ctx) anyerror!Ctx.Result {
+    const a = ctx.allocator;
+    const col = collectionFor(ctx, .read) catch |e| return refuse(ctx, e);
+    const cursor = intArg(ctx, u64, 1, 0) catch |e| return refuse(ctx, e);
+
+    try col.lockShared(ctx.store);
+    defer col.lock.unlockShared();
+    if (!col.exists) return ctx.err("not_found");
+
+    const where = filter.compileWhere(a, &col.meta, textArg(ctx, 2)) catch |e| return refuse(ctx, e);
+    const mask = try whereMask(a, col, where);
+    const rows = col.rows.items;
+
+    var w = codec.Writer.init(a);
+    const first_row = col.firstAfter(cursor);
+    const est_bytes = @min(response_budget + 1024, (rows.len -| first_row) * 96 + 64);
+    try w.list.ensureTotalCapacity(a, est_bytes);
+    try w.int(u32, 0); // n
+    try w.int(u8, 0); // more
+    try w.int(u64, cursor); // next_cursor
+    try w.int(u32, col.dim);
+    try w.list.append(a, '[');
+
+    var emitted: u32 = 0;
+    var more = false;
+    var next_cursor = cursor;
+    var i = first_row;
+    while (i < rows.len) : (i += 1) {
+        if (mask) |m| {
+            if (m[i] == 0) continue;
+        }
+        if (!rows[i].alive) continue;
+        if (w.len() >= response_budget) {
+            more = true;
+            break;
+        }
+        if (emitted > 0) try w.list.append(a, ',');
+        const mjson = col.rowMeta(i);
+        try w.list.appendSlice(a, if (mjson.len > 0) mjson else "{}");
+        emitted += 1;
+        next_cursor = rows[i].seq;
+    }
+    try w.list.append(a, ']');
+
+    w.patchInt(u32, 0, emitted);
+    w.patchInt(u8, 4, @intFromBool(more));
+    w.patchInt(u64, 5, next_cursor);
     return .{ .value = w.slice() };
 }
 
@@ -566,8 +819,9 @@ const Page = struct {
             if (!filter.matches(node, &emit.col.meta, idx, null)) return true;
         }
         if (where_doc) |*node| {
-            doc = try emit.docs.read(row.id());
-            if (!filter.matches(node, &emit.col.meta, idx, doc)) return true;
+            const d = emit.col.rowDoc(idx) orelse try emit.docs.read(row.id());
+            if (!matchesDocFast(node, d)) return true;
+            doc = d;
         }
         if (self.skipped < self.offset) {
             self.skipped += 1;
@@ -584,6 +838,79 @@ const Page = struct {
         self.emitted += 1;
         self.next_cursor = cursor_after;
         return true;
+    }
+
+    /// Emit a row whose document already matched `where_doc` in `DocScan`.
+    fn takeKnown(self: *Page, emit: *Emitter, idx: usize, doc: []const u8, cursor_after: u64) !bool {
+        if (self.skipped < self.offset) {
+            self.skipped += 1;
+            self.next_cursor = cursor_after;
+            return true;
+        }
+        if (emit.w.len() >= response_budget) {
+            self.more = true;
+            return false;
+        }
+        try emit.row(idx, doc);
+        self.emitted += 1;
+        self.next_cursor = cursor_after;
+        return true;
+    }
+};
+
+/// Parallel windowed document substring scanner for pre-lexical `mp_get`.
+const DocScan = struct {
+    const CHUNKS: usize = 16;
+    const CHUNK_ROWS: usize = 2048;
+    const WIN_ROWS: usize = CHUNKS * CHUNK_ROWS;
+
+    col: *const Collection,
+    mask: ?[]const u8,
+    wd: *const filter.Node,
+    win_start: usize = 0,
+    win_end: usize = 0,
+    cap_per_chunk: usize = CHUNK_ROWS,
+    matches: [CHUNKS]std.ArrayList(u32) = @splat(.empty),
+    fallback: std.atomic.Value(u8) = .init(0),
+
+    fn reset(self: *DocScan, start: usize, end: usize, cap: usize) void {
+        self.win_start = start;
+        self.win_end = end;
+        self.cap_per_chunk = cap;
+        self.fallback.store(0, .monotonic);
+        for (&self.matches) |*m| m.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *DocScan) void {
+        for (&self.matches) |*m| m.deinit(std.heap.c_allocator);
+    }
+
+    fn part(raw: *anyopaque, p: usize, _: usize) void {
+        const self: *DocScan = @ptrCast(@alignCast(raw));
+        if (self.fallback.load(.monotonic) != 0) return;
+        const lo = self.win_start + p * CHUNK_ROWS;
+        const hi = @min(lo + CHUNK_ROWS, self.win_end);
+        const rows = self.col.rows.items;
+        const mask = self.mask;
+        const cap = self.cap_per_chunk;
+        var out = &self.matches[p];
+        for (lo..hi) |i| {
+            if (mask) |m| {
+                if (m[i] == 0) continue;
+            }
+            if (!rows[i].alive) continue;
+            const d = self.col.rowDoc(i) orelse {
+                self.fallback.store(1, .monotonic);
+                return;
+            };
+            if (matchesDocFast(self.wd, d)) {
+                out.append(std.heap.c_allocator, @intCast(i)) catch {
+                    self.fallback.store(1, .monotonic);
+                    return;
+                };
+                if (out.items.len >= cap) break;
+            }
+        }
     }
 };
 
@@ -614,50 +941,69 @@ fn better(_: void, a: Hit, b: Hit) bool {
 }
 
 /// Bounded heap whose root is the worst hit kept so far.
+/// Uses hole-sifting (1 write per level) and direct min-heap extraction.
 const TopK = struct {
     items: []Hit,
     len: usize = 0,
 
     inline fn offer(self: *TopK, hit: Hit) void {
-        if (self.len == self.items.len) {
-            if (self.len == 0 or !worse(self.items[0], hit)) return;
-            self.items[0] = hit;
-            self.siftDown();
+        const heap = self.items;
+        if (self.len == heap.len) {
+            if (self.len == 0 or !worse(heap[0], hit)) return;
+            self.siftDownReplace(hit);
             return;
         }
         var i = self.len;
         self.len += 1;
-        self.items[i] = hit;
         while (i > 0) {
             const parent = (i - 1) / 2;
-            if (!worse(self.items[i], self.items[parent])) break;
-            std.mem.swap(Hit, &self.items[i], &self.items[parent]);
+            if (!worse(hit, heap[parent])) break;
+            heap[i] = heap[parent];
             i = parent;
         }
+        heap[i] = hit;
     }
 
-    fn siftDown(self: *TopK) void {
+    inline fn siftDownReplace(self: *TopK, item: Hit) void {
+        const heap = self.items;
+        const n = self.len;
         var i: usize = 0;
         while (true) {
-            var m = i;
             const l = 2 * i + 1;
+            if (l >= n) break;
             const r = l + 1;
-            if (l < self.len and worse(self.items[l], self.items[m])) m = l;
-            if (r < self.len and worse(self.items[r], self.items[m])) m = r;
-            if (m == i) return;
-            std.mem.swap(Hit, &self.items[i], &self.items[m]);
-            i = m;
+            const child = if (r < n and worse(heap[r], heap[l])) r else l;
+            if (!worse(heap[child], item)) break;
+            heap[i] = heap[child];
+            i = child;
         }
+        heap[i] = item;
     }
 
     fn sorted(self: *TopK) []Hit {
         const hits = self.items[0..self.len];
-        std.sort.heap(Hit, hits, {}, better);
+        var end = self.len;
+        while (end > 1) {
+            end -= 1;
+            const last = hits[end];
+            hits[end] = hits[0];
+            var i: usize = 0;
+            while (true) {
+                const l = 2 * i + 1;
+                if (l >= end) break;
+                const r = l + 1;
+                const child = if (r < end and worse(hits[r], hits[l])) r else l;
+                if (!worse(hits[child], last)) break;
+                hits[i] = hits[child];
+                i = child;
+            }
+            hits[i] = last;
+        }
         return hits;
     }
 };
 
-const PREFETCH_AHEAD = 4;
+const PREFETCH_AHEAD = 8;
 
 inline fn prefetchRow(row: [*]align(1) const f32, dim: usize) void {
     const bytes: [*]const u8 = @ptrCast(row);
@@ -665,13 +1011,13 @@ inline fn prefetchRow(row: [*]align(1) const f32, dim: usize) void {
     while (off < dim * @sizeOf(f32)) : (off += 64) @prefetch(bytes + off, .{});
 }
 
-/// Floats scored per claimed part of a parallel scan: about 2 MiB of vectors,
-/// small enough that cores of different speed stay balanced.
-pub var scan_chunk_floats: usize = 1 << 19;
+/// Floats scored per claimed part of a parallel scan (~256 KiB of vectors,
+/// balancing cores cleanly even on medium shortlists like k=500).
+pub var scan_chunk_floats: usize = 1 << 16;
 
 /// A scan at least this large (rows x dimensions) is split across the helper
 /// pool; below it, waking other threads costs more than it saves.
-pub var parallel_min_floats: usize = 1 << 21;
+pub var parallel_min_floats: usize = 1 << 18;
 
 /// One query's pass over every row, or over the rows a filter left.
 const Scan = struct {
@@ -698,18 +1044,54 @@ const Scan = struct {
     fn range(self: *const Scan, top: *TopK, lo: usize, hi: usize) void {
         const dim = self.dim;
         const vecs = self.vecs;
-        // One row's vector is not next to the next row's, which defeats the
-        // hardware prefetcher: ask for the rows a few steps ahead.
+        const inv = self.inv_norms;
+        const q = self.query;
+        // 4-way batched exact dot product: loads `q` once per 4 rows and overlaps
+        // 4 cache-miss streams with bit-identical IEEE-754 order to `kernel.dot`.
         if (self.candidates) |c| {
-            for (c[lo..hi], lo..) |idx, j| {
-                if (j + PREFETCH_AHEAD < c.len) prefetchRow(vecs[c[j + PREFETCH_AHEAD]], dim);
-                const sim = kernel.dot(self.query, vecs[idx][0..dim]) * self.inv_norms[idx];
+            var j = lo;
+            while (j + 4 <= hi) : (j += 4) {
+                if (j + PREFETCH_AHEAD + 3 < c.len) {
+                    inline for (0..4) |k| prefetchRow(vecs[c[j + PREFETCH_AHEAD + k]], dim);
+                }
+                const r0 = c[j];
+                const r1 = c[j + 1];
+                const r2 = c[j + 2];
+                const r3 = c[j + 3];
+                const dots = kernel.dotBatch4(q, .{
+                    vecs[r0][0..dim],
+                    vecs[r1][0..dim],
+                    vecs[r2][0..dim],
+                    vecs[r3][0..dim],
+                });
+                top.offer(.{ .sim = dots[0] * inv[r0], .idx = r0 });
+                top.offer(.{ .sim = dots[1] * inv[r1], .idx = r1 });
+                top.offer(.{ .sim = dots[2] * inv[r2], .idx = r2 });
+                top.offer(.{ .sim = dots[3] * inv[r3], .idx = r3 });
+            }
+            while (j < hi) : (j += 1) {
+                const idx = c[j];
+                const sim = kernel.dot(q, vecs[idx][0..dim]) * inv[idx];
                 top.offer(.{ .sim = sim, .idx = idx });
             }
         } else {
-            for (lo..hi) |idx| {
-                if (idx + PREFETCH_AHEAD < vecs.len) prefetchRow(vecs[idx + PREFETCH_AHEAD], dim);
-                const sim = kernel.dot(self.query, vecs[idx][0..dim]) * self.inv_norms[idx];
+            var idx = lo;
+            while (idx + 4 <= hi) : (idx += 4) {
+                if (idx + PREFETCH_AHEAD + 3 < vecs.len) {
+                    inline for (0..4) |k| prefetchRow(vecs[idx + PREFETCH_AHEAD + k], dim);
+                }
+                const dots = kernel.dotBatch4(q, .{
+                    vecs[idx][0..dim],
+                    vecs[idx + 1][0..dim],
+                    vecs[idx + 2][0..dim],
+                    vecs[idx + 3][0..dim],
+                });
+                inline for (0..4) |k| {
+                    top.offer(.{ .sim = dots[k] * inv[idx + k], .idx = @intCast(idx + k) });
+                }
+            }
+            while (idx < hi) : (idx += 1) {
+                const sim = kernel.dot(q, vecs[idx][0..dim]) * inv[idx];
                 top.offer(.{ .sim = sim, .idx = @intCast(idx) });
             }
         }
@@ -758,10 +1140,20 @@ fn mpQuery(ctx: *Ctx) anyerror!Ctx.Result {
     const live = if (candidates) |c| c.len else col.liveCount();
     const dim: usize = col.dim;
     const keep = @min(@as(usize, k), live);
-    // The first pass steps over deleted rows by itself; the exact scan has to
-    // be told which rows are left.
+
+    // Lazily build the adaptive 32-d orthonormal subspace index in the background
+    // on the first query once the collection is large enough.
+    if (!col.sub.attempted and col.liveCount() >= subspace.MIN_ROWS and col.dim >= subspace.MIN_DIM) {
+        col.buildSubspaceInBackground();
+    }
+
+    // Tier 1 (32-d subspace, 40 B/row) and Tier 2 (full-dim coarse, dim B/row).
+    // Respect `coarse.min_rows` as the master switch so parity tests forcing a
+    // full exact scan (`coarse.min_rows = maxInt`) bypass both tiers.
+    const sub_active = col.sub.ready and coarse.min_rows <= live and subspace.Search.worthIt(live, keep);
     const first_pass = coarse.Search.worthIt(live, keep);
-    if (candidates == null and col.dead > 0 and !first_pass) candidates = try eligible(a, col, null, null, &docs);
+    const any_prefilter = sub_active or first_pass;
+    if (candidates == null and col.dead > 0 and !any_prefilter) candidates = try eligible(a, col, null, null, &docs);
     const total = if (candidates) |c| c.len else rows.len;
 
     // A scan worth waking other cores for gets one heap per thread; the
@@ -782,37 +1174,112 @@ fn mpQuery(ctx: *Ctx) anyerror!Ctx.Result {
     };
     var emit = Emitter{ .col = col, .w = &w, .docs = &docs, .flags = flags };
 
-    // The first pass takes the queries of a call several at a time: one read
-    // of the rows serves all of them.
+    // Tier 1: 32-d orthonormal subspace search (40 B/row, L3-resident).
+    var sub_search: ?subspace.Search = null;
+    if (sub_active) sub_search = try subspace.Search.init(a, &col.sub, candidates, total, keep, nq);
+    defer if (sub_search) |*s| s.deinit();
+
+    // Tier 2: full-dim coarse search (lazily initialized if Tier 1 is inactive or misses a query).
     var search: ?coarse.Search = null;
-    if (first_pass) search = try coarse.Search.init(a, col.codes.items, col.factors.items, dim, candidates, total, keep, nq);
-    const group = if (search) |*s| s.group else 1;
-    const query_codes = try a.alloc(i16, if (first_pass) group * dim else 0);
-    const prepared = try a.alloc(coarse.Query, group);
-    const place = try a.alloc(?usize, group);
+    if (!sub_active and first_pass) {
+        search = try coarse.Search.init(a, col.codes.items, col.factors.items, dim, candidates, total, keep, nq);
+    }
+    defer if (search) |*s| s.deinit();
+
+    const group: usize = if (sub_search) |*s| s.group else if (search) |*s| s.group else 1;
+    const sub_prepared = try a.alloc(subspace.Query, if (sub_active) group else 0);
+    const sub_place = try a.alloc(?usize, if (sub_active) group else 0);
+    const qstride = dim * coarse.QUERY_CODE_STRIDE;
+    var query_codes: []coarse.QueryCode = &.{};
+    var prepared: []coarse.Query = &.{};
+    var place: []?usize = &.{};
+    if (!sub_active and first_pass) {
+        query_codes = try a.alloc(coarse.QueryCode, group * qstride);
+        prepared = try a.alloc(coarse.Query, group);
+        place = try a.alloc(?usize, group);
+    }
 
     var done: usize = 0;
     while (done < nq) : (done += group) {
         const batch = @min(group, nq - done);
-        if (search) |*s| {
+        var coarse_ran = false;
+
+        if (sub_search) |*ss| {
+            var sub_fit: usize = 0;
+            var sub_miss: usize = 0;
+            for (sub_place[0..batch], done..) |*at, qi| {
+                at.* = null;
+                sub_prepared[sub_fit] = col.sub.prepare(q_all[qi * dim ..][0..dim]) orelse {
+                    sub_miss += 1;
+                    continue;
+                };
+                at.* = sub_fit;
+                sub_fit += 1;
+            }
+            if (sub_fit > 0) ss.run(sub_prepared[0..sub_fit]);
+
+            // Any out-of-subspace query falls back seamlessly to Tier 2 `coarse.Search`.
+            if (sub_miss > 0 and first_pass) {
+                if (search == null) {
+                    search = try coarse.Search.init(a, col.codes.items, col.factors.items, dim, candidates, total, keep, nq);
+                    query_codes = try a.alloc(coarse.QueryCode, group * qstride);
+                    prepared = try a.alloc(coarse.Query, group);
+                    place = try a.alloc(?usize, group);
+                }
+                var fit: usize = 0;
+                for (place[0..batch], sub_place[0..batch], done..) |*cat, sat, qi| {
+                    cat.* = null;
+                    if (sat != null) continue;
+                    prepared[fit] = coarse.prepare(q_all[qi * dim ..][0..dim], query_codes[fit * qstride ..][0..qstride]) orelse continue;
+                    cat.* = fit;
+                    fit += 1;
+                }
+                if (fit > 0) {
+                    search.?.run(prepared[0..fit]);
+                    coarse_ran = true;
+                }
+            }
+        } else if (search) |*s| {
             var fit: usize = 0;
             for (place[0..batch], done..) |*at, qi| {
                 at.* = null;
-                // A query the bytes cannot stand for gets the full scan.
-                prepared[fit] = coarse.prepare(q_all[qi * dim ..][0..dim], query_codes[fit * dim ..][0..dim]) orelse continue;
+                prepared[fit] = coarse.prepare(q_all[qi * dim ..][0..dim], query_codes[fit * qstride ..][0..qstride]) orelse continue;
                 at.* = fit;
                 fit += 1;
             }
             s.run(prepared[0..fit]);
+            coarse_ran = true;
         }
+
         for (0..batch) |g| {
             const qi = done + g;
             @memcpy(std.mem.sliceAsBytes(query), std.mem.sliceAsBytes(q_all[qi * dim ..][0..dim]));
             const inv_q = index.invNorm(query);
 
             var short: ?[]const u32 = null;
-            if (search) |*s| {
-                if (place[g]) |at| short = try s.shortlist(a, at);
+            if (sub_search) |*ss| {
+                if (sub_place[g]) |at| {
+                    if (try ss.shortlist(a, at)) |sub_list| {
+                        short = sub_list;
+                        // If Tier 1 left a large shortlist on a borderline query, narrow it
+                        // further with a targeted Tier 2 `coarse.Search` over `sub_list`!
+                        if (sub_list.len > @max(keep * 8, 512) and coarse.Search.worthIt(sub_list.len, keep)) {
+                            const cq_buf = try a.alloc(coarse.QueryCode, qstride);
+                            if (coarse.prepare(query, cq_buf)) |cq| {
+                                var refine = try coarse.Search.init(a, col.codes.items, col.factors.items, dim, sub_list, sub_list.len, keep, 1);
+                                defer refine.deinit();
+                                const cqs = [_]coarse.Query{cq};
+                                refine.run(&cqs);
+                                if (try refine.shortlist(a, 0)) |refined| short = refined;
+                            }
+                        }
+                    }
+                }
+            }
+            if (short == null and coarse_ran) {
+                if (search) |*s| {
+                    if (place[g]) |at| short = try s.shortlist(a, at);
+                }
             }
             if (short) |list| {
                 _ = col.narrowed.fetchAdd(1, .monotonic);
@@ -832,11 +1299,7 @@ fn mpQuery(ctx: *Ctx) anyerror!Ctx.Result {
             for (hits) |hit| {
                 if (w.len() > RESPONSE_LIMIT) return ctx.err("response_too_large: lower n_results or include less");
                 const distance = std.math.clamp(1.0 - hit.sim * inv_q, 0.0, 2.0);
-                const at = w.len();
-                try emit.row(hit.idx, null);
-                // The distance goes right after the id.
-                const id_len = rows[hit.idx].id_len;
-                try insertFloat(&w, at + 4 + id_len, distance);
+                try emit.rowWithFloat(hit.idx, distance, null);
             }
         }
     }
@@ -852,14 +1315,79 @@ fn eligible(
     docs: *DocReader,
 ) ![]const u32 {
     const mask = try whereMask(a, col, where);
-    var list: std.ArrayListUnmanaged(u32) = .empty;
+    var list: std.ArrayList(u32) = .empty;
+    if (where_doc) |*wd| {
+        if (col.lex.ready and !col.has_escaped_docs) {
+            if (extractRequiredNeedle(wd)) |needle| {
+                if (try col.lex.candidateRowsForNeedle(a, needle)) |cands| {
+                    for (cands) |row_idx| {
+                        const i: usize = row_idx;
+                        if (mask) |m| {
+                            if (m[i] == 0) continue;
+                        }
+                        const row = &col.rows.items[i];
+                        if (!row.alive) continue;
+                        const d = col.rowDoc(i) orelse try docs.read(row.id());
+                        if (!matchesDocFast(wd, d)) continue;
+                        try list.append(a, row_idx);
+                    }
+                    return list.items;
+                }
+            }
+        }
+    }
+    // Fast SIMD path for metadata-only filters (`where_doc == null`):
+    // avoids reading `col.rows.items` (32 B/row) when `col.dead == 0`, counts
+    // exact output size with 32-byte vectors, and extracts indices via `@ctz`.
+    if (where_doc == null) {
+        if (mask) |m| {
+            const n = col.rows.items.len;
+            const V = @Vector(32, u8);
+            const zero_v: V = @splat(0);
+            var matched: usize = 0;
+            var i: usize = 0;
+            while (i + 32 <= n) : (i += 32) {
+                const v: V = m[i..][0..32].*;
+                const bits: u32 = @bitCast(v != zero_v);
+                matched += @popCount(bits);
+            }
+            while (i < n) : (i += 1) {
+                if (m[i] != 0) matched += 1;
+            }
+            if (matched == 0) return &.{};
+            const out = try a.alloc(u32, matched);
+            var w: usize = 0;
+            const rows_slice = col.rows.items;
+            const no_dead = col.dead == 0;
+            i = 0;
+            while (i + 32 <= n) : (i += 32) {
+                const v: V = m[i..][0..32].*;
+                var bits: u32 = @bitCast(v != zero_v);
+                while (bits != 0) : (bits &= bits - 1) {
+                    const row_idx = i + @ctz(bits);
+                    if (no_dead or rows_slice[row_idx].alive) {
+                        out[w] = @intCast(row_idx);
+                        w += 1;
+                    }
+                }
+            }
+            while (i < n) : (i += 1) {
+                if (m[i] != 0 and (no_dead or rows_slice[i].alive)) {
+                    out[w] = @intCast(i);
+                    w += 1;
+                }
+            }
+            return out[0..w];
+        }
+    }
     for (col.rows.items, 0..) |*row, i| {
         if (mask) |m| {
             if (m[i] == 0) continue;
         }
         if (!row.alive) continue;
         if (where_doc) |*node| {
-            if (!filter.matches(node, &col.meta, i, try docs.read(row.id()))) continue;
+            const d = col.rowDoc(i) orelse try docs.read(row.id());
+            if (!matchesDocFast(node, d)) continue;
         }
         try list.append(a, @intCast(i));
     }
@@ -933,21 +1461,59 @@ inline fn latest(v: *const filter.Val) i64 {
     return if (v.when == .naive) v.int +| stamp.NAIVE_SLACK else v.int;
 }
 
-/// What the value with id `val` says about time; `.none` for no value at all.
-inline fn whenOf(values: []const filter.Val, val: u32) stamp.Kind {
-    return if (val != 0 and values[val].tag == .str) values[val].when else .none;
+/// What the tagged column cell `raw` says about time; `.none` for missing or non-string.
+inline fn whenOf(meta: *const filter.Meta, raw: u32) stamp.Kind {
+    const v = meta.value(raw) orelse return .none;
+    return if (v.tag == .str) v.when else .none;
 }
 
 /// Newest first; the same instant by its text, highest first; then storage order.
-fn newerFirst(values: []const filter.Val, x: Timed, y: Timed) bool {
+fn newerFirst(meta: *const filter.Meta, x: Timed, y: Timed) bool {
     if (x.micros != y.micros) return x.micros > y.micros;
-    if (x.val != y.val) switch (std.mem.order(u8, values[x.val].str, values[y.val].str)) {
+    if (x.val != y.val) switch (std.mem.order(u8, meta.strOf(meta.value(x.val).?), meta.strOf(meta.value(y.val).?))) {
         .gt => return true,
         .lt => return false,
         .eq => {},
     };
     return x.row < y.row;
 }
+
+/// Bounded min-heap of `Timed` whose root is the oldest of the newest `items.len` instant rows.
+const TopTimed = struct {
+    items: []Timed,
+    len: usize = 0,
+
+    inline fn offer(self: *TopTimed, meta: *const filter.Meta, t: Timed) void {
+        const heap = self.items;
+        if (self.len < heap.len) {
+            var i = self.len;
+            self.len += 1;
+            while (i > 0) {
+                const parent = (i - 1) / 2;
+                if (!newerFirst(meta, heap[parent], t)) break;
+                heap[i] = heap[parent];
+                i = parent;
+            }
+            heap[i] = t;
+            return;
+        }
+        if (heap.len == 0) return;
+        // Fast reject: almost all rows are older than heap[0].micros.
+        if (t.micros < heap[0].micros) return;
+        if (!newerFirst(meta, t, heap[0])) return;
+        var i: usize = 0;
+        while (true) {
+            const l = 2 * i + 1;
+            if (l >= self.len) break;
+            const r = l + 1;
+            const child = if (r < self.len and newerFirst(meta, heap[l], heap[r])) r else l;
+            if (!newerFirst(meta, t, heap[child])) break;
+            heap[i] = heap[child];
+            i = child;
+        }
+        heap[i] = t;
+    }
+};
 
 /// The largest values offered, as many as `items` holds, kept as a min-heap:
 /// once full, the root is the smallest of them.
@@ -1011,27 +1577,61 @@ fn mpRecent(ctx: *Ctx) anyerror!Ctx.Result {
 
     const mask = try whereMask(a, col, where);
     const column: ?[]const u32 = if (col.meta.lookupKey(textArg(ctx, 4))) |key| col.meta.column(key) else null;
+    const meta_ptr = &col.meta;
     const values = col.meta.values.items;
 
-    // Pass 1: count the rows that carry a timestamp and find the floor, the
-    // `limit`-th latest of their earliest possible instants. A deleted row's
-    // columns are zeroed, so only a row without a value needs its own look.
-    var lows = Largest{ .items = try a.alloc(i64, limit) };
+    // Pass 1: maintain the top `limit` exact `.instant` timestamps in one pass.
+    // If no `.naive` or `.other` timestamps appear (the common case), Pass 2 is skipped completely!
+    var top_instant = TopTimed{ .items = try a.alloc(Timed, limit) };
+    var lows = Largest{ .items = &.{} };
+    var saw_naive = false;
     var timed_count: usize = 0;
-    var unread: std.ArrayListUnmanaged(u32) = .empty; // strings only the client can place
-    var blank: std.ArrayListUnmanaged(u32) = .empty; // no timestamp: the first `limit` in storage order
-    for (0..rows.len) |i| {
-        if (mask) |m| {
-            if (m[i] == 0) continue;
+    var unread: std.ArrayList(u32) = .empty; // strings only the client can place
+    var blank: std.ArrayList(u32) = .empty; // no timestamp: the first `limit` in storage order
+
+    if (column) |c| {
+        for (0..rows.len) |i| {
+            if (mask) |m| {
+                if (m[i] == 0) continue;
+            }
+            const raw = c[i];
+            if (raw == 0 or filter.isInline(raw)) {
+                if (blank.items.len < limit and rows[i].alive) try blank.append(a, @intCast(i));
+                continue;
+            }
+            const v = &values[filter.decodeDict(raw)];
+            const when: stamp.Kind = if (v.tag == .str) v.when else .none;
+            switch (when) {
+                .instant => {
+                    timed_count += 1;
+                    if (!saw_naive) {
+                        top_instant.offer(meta_ptr, .{ .row = @intCast(i), .val = raw, .naive = false, .micros = v.int });
+                    } else {
+                        lows.offer(v.int);
+                    }
+                },
+                .naive => {
+                    if (!saw_naive) {
+                        saw_naive = true;
+                        lows = .{ .items = try a.alloc(i64, limit) };
+                        for (top_instant.items[0..top_instant.len]) |t| lows.offer(t.micros);
+                    }
+                    timed_count += 1;
+                    lows.offer(earliest(v));
+                },
+                .other => try unread.append(a, @intCast(i)),
+                .none => if (blank.items.len < limit and rows[i].alive) try blank.append(a, @intCast(i)),
+            }
         }
-        const val: u32 = if (column) |c| c[i] else 0;
-        switch (whenOf(values, val)) {
-            .instant, .naive => {
-                timed_count += 1;
-                lows.offer(earliest(&values[val]));
-            },
-            .other => try unread.append(a, @intCast(i)),
-            .none => if (blank.items.len < limit and rows[i].alive) try blank.append(a, @intCast(i)),
+    } else {
+        for (0..rows.len) |i| {
+            if (mask) |m| {
+                if (m[i] == 0) continue;
+            }
+            if (rows[i].alive) {
+                try blank.append(a, @intCast(i));
+                if (blank.items.len >= limit) break;
+            }
         }
     }
 
@@ -1039,25 +1639,57 @@ fn mpRecent(ctx: *Ctx) anyerror!Ctx.Result {
     const strings = timed_count + unread.items.len;
     const fill = if (strings >= limit) 0 else @min(blank.items.len, limit - strings);
 
-    // Pass 2: at least `limit` rows are certainly no older than the floor, so
-    // a row that is certainly older than it cannot be among the newest `limit`.
-    const floor: i64 = if (timed_count > limit) lows.items[0] else std.math.minInt(i64);
-    var timed: std.ArrayListUnmanaged(Timed) = .empty;
-    var ranked = unread.items.len == 0;
-    for (0..rows.len) |i| {
-        const val: u32 = if (column) |c| c[i] else break;
-        const when = whenOf(values, val);
-        if (when != .instant and when != .naive) continue;
-        if (latest(&values[val]) < floor) continue;
-        if (mask) |m| {
-            if (m[i] == 0) continue;
+    // 1-pass fast path: every timestamp was an exact `.instant` and no `.other` strings exist!
+    if (!saw_naive and unread.items.len == 0) {
+        const top = top_instant.items[0..top_instant.len];
+        std.sort.pdq(Timed, top, meta_ptr, newerFirst);
+        var docs = DocReader.init(ctx, col.ns);
+        defer docs.deinit();
+        var emit = Emitter{ .col = col, .w = &w, .docs = &docs, .flags = flags };
+        var whole: u32 = 0;
+        var in_budget = true;
+        for (0..top.len + fill) |k| {
+            const idx: u32 = if (k < top.len) top[k].row else blank.items[k - top.len];
+            if (w.len() > RESPONSE_LIMIT) return ctx.err("response_too_large: lower the limit");
+            in_budget = in_budget and w.len() < response_budget;
+            if (in_budget) {
+                try emit.row(idx, null);
+                whole += 1;
+            } else {
+                try w.blob(rows[idx].id());
+            }
         }
-        ranked = ranked and when == .instant;
-        try timed.append(a, .{ .row = @intCast(i), .val = val, .naive = when == .naive, .micros = values[val].int });
+        w.patchInt(u32, 0, @intCast(top.len + fill));
+        w.patchInt(u8, 4, 1);
+        w.patchInt(u32, 18, whole);
+        return .{ .value = w.slice() };
+    }
+
+    // Fallback 2-pass path for naive or unparsed timestamps.
+    if (!saw_naive) {
+        lows = .{ .items = try a.alloc(i64, limit) };
+        for (top_instant.items[0..top_instant.len]) |t| lows.offer(t.micros);
+    }
+    const floor: i64 = if (timed_count > limit) lows.items[0] else std.math.minInt(i64);
+    var timed: std.ArrayList(Timed) = .empty;
+    var ranked = unread.items.len == 0;
+    if (column) |c| {
+        for (0..rows.len) |i| {
+            const raw = c[i];
+            const when = whenOf(meta_ptr, raw);
+            if (when != .instant and when != .naive) continue;
+            const v = meta_ptr.value(raw).?;
+            if (latest(v) < floor) continue;
+            if (mask) |m| {
+                if (m[i] == 0) continue;
+            }
+            ranked = ranked and when == .instant;
+            try timed.append(a, .{ .row = @intCast(i), .val = raw, .naive = when == .naive, .micros = v.int });
+        }
     }
 
     if (ranked) {
-        std.sort.pdq(Timed, timed.items, values, newerFirst);
+        std.sort.pdq(Timed, timed.items, meta_ptr, newerFirst);
         const top = timed.items[0..@min(timed.items.len, limit)];
         var docs = DocReader.init(ctx, col.ns);
         defer docs.deinit();
@@ -1096,9 +1728,10 @@ fn mpRecent(ctx: *Ctx) anyerror!Ctx.Result {
             w.patchInt(u8, 5, 1);
             break;
         }
-        const val: u32 = if (column) |c| c[i] else 0;
+        const raw: u32 = if (column) |c| c[i] else 0;
         try w.blob(rows[i].id());
-        try w.blob(if (val != 0 and values[val].tag == .str) values[val].str else "");
+        const text: []const u8 = if (meta_ptr.value(raw)) |v| (if (v.tag == .str) meta_ptr.strOf(v) else "") else "";
+        try w.blob(text);
         n += 1;
         w.patchInt(u64, 6, rows[i].seq);
     }
@@ -1141,10 +1774,7 @@ fn mpLexical(ctx: *Ctx) anyerror!Ctx.Result {
     var emit = Emitter{ .col = col, .w = &w, .docs = &docs, .flags = flags };
     for (hits) |hit| {
         if (w.len() > RESPONSE_LIMIT) return ctx.err("response_too_large: lower n_results or include less");
-        const at = w.len();
-        try emit.row(hit.row, null);
-        // The score goes right after the id, where mp_query puts the distance.
-        try insertFloat(&w, at + 4 + rows[hit.row].id_len, @floatCast(hit.score));
+        try emit.rowWithFloat(hit.row, @floatCast(hit.score), null);
     }
     w.patchInt(u32, 0, @intCast(hits.len));
     return .{ .value = w.slice() };
@@ -1176,7 +1806,7 @@ fn deleteLocked(ctx: *Ctx) !Ctx.Result {
     if (!col.exists) return ctx.err("not_found");
 
     const where = filter.compileWhere(a, &col.meta, where_text) catch |e| return refuse(ctx, e);
-    var targets: std.ArrayListUnmanaged(u32) = .empty;
+    var targets: std.ArrayList(u32) = .empty;
     if (ids_blob.len > 0) {
         var ir = codec.Reader.init(ids_blob);
         const n_ids = ir.int(u32) catch |e| return refuse(ctx, e);
@@ -1235,31 +1865,42 @@ fn mpFacets(ctx: *Ctx) anyerror!Ctx.Result {
     if (!col.exists) return ctx.err("not_found");
     const where = filter.compileWhere(a, &col.meta, textArg(ctx, 2)) catch |e| return refuse(ctx, e);
 
-    // One pass over the field's column, counting by value id. A deleted row's
-    // columns are zeroed, so it reads as "no such key" like any other gap.
-    var facets: std.ArrayListUnmanaged(Facet) = .empty;
+    // One pass over the field's column, counting dictionary values + inline ints.
+    var facets: std.ArrayList(Facet) = .empty;
     if (col.meta.lookupKey(field)) |key| {
-        const counts = try a.alloc(u64, col.meta.values.items.len);
+        const counts = try a.alloc(u64, @max(col.meta.values.items.len, 1));
         @memset(counts, 0);
+        var inline_counts: std.AutoHashMapUnmanaged(i32, u64) = .empty;
         const mask = try whereMask(a, col, where);
-        for (col.meta.column(key), 0..) |id, row| {
+        for (col.meta.column(key), 0..) |raw, row| {
+            if (raw == 0) continue;
             if (mask) |m| {
                 if (m[row] == 0) continue;
             }
-            counts[id] += 1;
+            if (filter.isInline(raw)) {
+                const gop = try inline_counts.getOrPut(a, filter.decodeInline(raw));
+                if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
+            } else {
+                counts[filter.decodeDict(raw)] += 1;
+            }
         }
         counts[0] = 0;
-        for (counts, 0..) |count, id| {
+        for (counts, 0..) |count, dict_id| {
             if (count == 0) continue;
-            const v = &col.meta.values.items[id];
+            const v = &col.meta.values.items[dict_id];
             const text: []const u8 = switch (v.tag) {
-                .str => v.str, // valid while the shared lock is held
+                .str => col.meta.strOf(v), // valid while the shared lock is held
                 .int => try std.fmt.allocPrint(a, "{d}", .{v.int}),
-                .float => try std.fmt.allocPrint(a, "{d}", .{v.num}),
+                .float => try std.fmt.allocPrint(a, "{d}", .{v.num()}),
                 .boolean => if (v.int != 0) "True" else "False",
                 else => continue,
             };
             try facets.append(a, .{ .value = text, .count = count });
+        }
+        var it = inline_counts.iterator();
+        while (it.next()) |e| {
+            const text = try std.fmt.allocPrint(a, "{d}", .{e.key_ptr.*});
+            try facets.append(a, .{ .value = text, .count = e.value_ptr.* });
         }
     }
     std.sort.heap(Facet, facets.items, {}, facetOrder);
@@ -1298,7 +1939,7 @@ fn mpIdentity(ctx: *Ctx) anyerror!Ctx.Result {
 
 const KeyCollector = struct {
     alloc: std.mem.Allocator,
-    keys: std.ArrayListUnmanaged([]const u8) = .empty,
+    keys: std.ArrayList([]const u8) = .empty,
     failed: bool = false,
 
     fn onEntry(raw: *anyopaque, key: []const u8, _: []const u8, _: u64, _: bool) Store.ScanAction {
@@ -1349,14 +1990,15 @@ fn mpStats(ctx: *Ctx) anyerror!Ctx.Result {
     // Rows whose vector is a copy of the index's own, not the store's bytes.
     var own_vectors: usize = 0;
     for (col.rows.items) |*row| {
-        blob_bytes += row.blob.len;
+        if (row.own_blob) blob_bytes += row.blob.len;
         if (row.own_vec) own_vectors += 1;
     }
     const vector_bytes = own_vectors * col.dim * @sizeOf(f32) + col.vecs.capacity * @sizeOf(usize) +
         col.inv_norms.capacity * @sizeOf(f32);
     const coarse_bytes = col.codes.capacity + col.factors.capacity * @sizeOf(coarse.Factor);
+    const subspace_bytes = col.sub.memoryBytes();
     const lexical_bytes = col.lex.bytes();
-    const index_bytes = blob_bytes + col.meta.bytes() + vector_bytes + coarse_bytes + lexical_bytes +
+    const index_bytes = blob_bytes + col.meta.bytes() + vector_bytes + coarse_bytes + subspace_bytes + lexical_bytes +
         col.rows.capacity * @sizeOf(index.Row);
     const waits_for_fsync = durable_ack and ctx.store.config.sync_writes;
     // The log sizes at which this server folds it into the snapshot: when it
@@ -1375,6 +2017,7 @@ fn mpStats(ctx: *Ctx) anyerror!Ctx.Result {
             "\"kernel\":\"{s}\",\"domain\":\"{s}\"," ++
             "\"durable_ack\":{},\"wal_checkpoint\":{},\"wal_bytes\":{d},\"scan_threads\":{d}," ++
             "\"fold_leaving_bytes\":{d},\"fold_running_bytes\":{d}," ++
+            "\"stable_writes\":{},\"subspace_ready\":{},\"subspace_bytes\":{d}," ++
             "\"lexical_ready\":{},\"lexical_terms\":{d},\"lexical_postings\":{d},\"lexical_bytes\":{d}}}",
         .{
             col.exists,                     col.liveCount(),
@@ -1389,8 +2032,10 @@ fn mpStats(ctx: *Ctx) anyerror!Ctx.Result {
             waits_for_fsync,                can_checkpoint,
             ctx.store.walSize() catch 0,    pool.slots(),
             fold_leaving_bytes,             fold_running_bytes,
-            col.lex.ready,                  col.lex.termCount(),
-            col.lex.live,                   lexical_bytes,
+            index.stable_writes,            col.sub.ready,
+            subspace_bytes,                 col.lex.ready,
+            col.lex.termCount(),            col.lex.live,
+            lexical_bytes,
         },
     );
     return .{ .value = text };
@@ -1704,6 +2349,7 @@ pub const manifest = dom.Domain{
         .{ .name = "mp_upsert", .func = mpUpsert },
         .{ .name = "mp_update", .func = mpUpdate },
         .{ .name = "mp_get", .func = mpGet },
+        .{ .name = "mp_meta_array", .func = mpMetaArray },
         .{ .name = "mp_recent", .func = mpRecent },
         .{ .name = "mp_query", .func = mpQuery },
         .{ .name = "mp_lexical", .func = mpLexical },
@@ -1862,7 +2508,7 @@ const Harness = struct {
         const next = try std.fmt.allocPrint(a, "{d}", .{try r.int(u64)});
         _ = try r.int(u32);
         const whole_rows = try r.int(u32);
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         for (0..n) |i| {
             if (i > 0) try out.append(a, ',');
             try out.appendSlice(a, try r.blob());
@@ -1878,7 +2524,7 @@ const Harness = struct {
         var r = codec.Reader.init(try self.value(mpLexical, &.{ ns, "0", "1000", where, query }));
         const n = try r.int(u32);
         _ = try r.int(u32);
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         var last: f32 = std.math.inf(f32);
         for (0..n) |i| {
             if (i > 0) try out.append(a, ',');
@@ -1898,7 +2544,7 @@ const Harness = struct {
         _ = try r.int(u8);
         _ = try r.int(u64);
         _ = try r.int(u32);
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         for (0..n) |i| {
             if (i > 0) try out.append(self.arena.allocator(), ',');
             try out.appendSlice(self.arena.allocator(), try r.blob());
@@ -2219,13 +2865,14 @@ test "a restarted index reads vectors where the store keeps them, whatever is wr
         var done = codec.Reader.init(try h.value(mpCheckpoint, &.{"1"}));
         try testing.expectEqual(@as(u8, 1), try done.int(u8));
         _ = try h.value(mpUpsert, &.{ "b", "add", try T.rows(h, n, n + 2) });
-        try testing.expectEqual(@as(u64, n + 2), try ownVectors(h, "b"));
+        try testing.expectEqual(@as(u64, if (index.stable_writes) 0 else n + 2), try ownVectors(h, "b"));
         first_answer = try testing.allocator.dupe(u8, try T.bothWays(h, "7"));
     }
 
     // The process that finds them: the same answers to the byte, embeddings
-    // included, out of the store's own bytes. Only the two rows that were
-    // still in the log were copied.
+    // included, out of the store's own bytes. With `stable_writes`, WAL-replayed
+    // records also live in immutable slabs so 0 vectors are copied; otherwise only
+    // the two rows that were still in the log were copied.
     var second_answer: []u8 = &.{};
     defer testing.allocator.free(second_answer);
     {
@@ -2233,24 +2880,24 @@ test "a restarted index reads vectors where the store keeps them, whatever is wr
         defer h.destroy();
         try h.store.startBackgroundTasks();
         try testing.expectEqualSlices(u8, first_answer, try T.bothWays(h, "7"));
-        try testing.expectEqual(@as(u64, 2), try ownVectors(h, "b"));
+        try testing.expectEqual(@as(u64, if (index.stable_writes) 0 else 2), try ownVectors(h, "b"));
 
         // New metadata leaves a row's vector where it is.
         try testing.expectEqual(@as(u32, 1), try h.updated("b", "2", try h.patches(INC_META, dim, &.{.{ .id = "r5", .meta = "{\"g\":9}" }})));
-        try testing.expectEqual(@as(u64, 2), try ownVectors(h, "b"));
+        try testing.expectEqual(@as(u64, if (index.stable_writes) 0 else 2), try ownVectors(h, "b"));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&T.vector(5)), std.mem.sliceAsBytes((try h.whole("b", "r5")).vec));
         try T.expectAt(h, &T.vector(5), "r5");
 
-        // A new vector is a copy, by either door, and a second one takes the
-        // place of the first.
+        // A new vector is borrowed from the store's live slab (or copied without
+        // `stable_writes`), by either door, and a second one takes the place of the first.
         const turned = [dim]f32{ -3, 1, 4, 1, -5, 9, 2, -6 };
         const again = [dim]f32{ 2, 7, -1, 8, 2, -8, 1, 8 };
         const other = [_]Harness.Drawer{.{ .id = "r7", .meta = "{\"g\":2}", .doc = "rewritten", .vec = &turned }};
         _ = try h.value(mpUpsert, &.{ "b", "upsert", try h.batch(&other) });
-        try testing.expectEqual(@as(u64, 3), try ownVectors(h, "b"));
+        try testing.expectEqual(@as(u64, if (index.stable_writes) 0 else 3), try ownVectors(h, "b"));
         try testing.expectEqual(@as(u32, 1), try h.updated("b", "4", try h.patches(INC_EMB, dim, &.{.{ .id = "r9", .vec = &turned }})));
         try testing.expectEqual(@as(u32, 1), try h.updated("b", "4", try h.patches(INC_EMB, dim, &.{.{ .id = "r9", .vec = &again }})));
-        try testing.expectEqual(@as(u64, 4), try ownVectors(h, "b"));
+        try testing.expectEqual(@as(u64, if (index.stable_writes) 0 else 4), try ownVectors(h, "b"));
         try T.expectAt(h, &turned, "r7");
         try T.expectAt(h, &again, "r9");
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&again), std.mem.sliceAsBytes((try h.whole("b", "r9")).vec));
@@ -2267,11 +2914,11 @@ test "a restarted index reads vectors where the store keeps them, whatever is wr
         // A deleted row keeps its place and its vector until the rows are
         // squeezed together; then every row that stays takes its own along.
         _ = try h.value(mpDelete, &.{ "b", "", try h.idList(&.{ "r11", "r13", "r14", "r600" }) });
-        try testing.expectEqual(@as(u64, 4), try ownVectors(h, "b"));
+        try testing.expectEqual(@as(u64, if (index.stable_writes) 0 else 4), try ownVectors(h, "b"));
         _ = try h.value(mpDelete, &.{ "b", "", try T.ids(h, 100, 420) });
         const count = try h.value(mpCount, &.{"b"});
         try testing.expectEqual(@as(u64, n + 2 - 4 - 320), std.mem.readInt(u64, count[0..8], .little));
-        try testing.expectEqual(@as(u64, 3), try ownVectors(h, "b")); // r7, r9, r601
+        try testing.expectEqual(@as(u64, if (index.stable_writes) 0 else 3), try ownVectors(h, "b")); // r7, r9, r601
         try T.expectAt(h, &T.vector(3), "r3");
         try T.expectAt(h, &T.vector(420), "r420");
         try T.expectAt(h, &T.vector(599), "r599");
@@ -2286,15 +2933,14 @@ test "a restarted index reads vectors where the store keeps them, whatever is wr
     }
 
     // Once more, without a snapshot in between: everything the second process
-    // wrote comes out of the log, so those rows are copies again (r5, r7, r9,
-    // r601, and the place of the record that could not be used), and the rest
-    // is still read where the store keeps it.
+    // wrote comes out of the log (in immutable slabs with `stable_writes`, or
+    // copied otherwise), and the rest is still read where the store keeps it.
     {
         const h = try Harness.open(config);
         defer h.destroy();
         try h.store.startBackgroundTasks();
         try testing.expectEqualSlices(u8, second_answer, try T.bothWays(h, "7"));
-        try testing.expectEqual(@as(u64, 5), try ownVectors(h, "b"));
+        try testing.expectEqual(@as(u64, if (index.stable_writes) 0 else 5), try ownVectors(h, "b"));
         _ = try h.value(mpDrop, &.{"b"});
         try testing.expectEqual(@as(u64, 0), try ownVectors(h, "b"));
     }
@@ -2956,7 +3602,7 @@ test "recent: what only the reader can place is handed over, and only what could
     const saved = response_budget;
     defer response_budget = saved;
     response_budget = 40;
-    var seen: std.ArrayListUnmanaged(u8) = .empty;
+    var seen: std.ArrayList(u8) = .empty;
     var cursor: []const u8 = "0";
     var pages: usize = 0;
     while (true) : (pages += 1) {
@@ -3042,6 +3688,94 @@ test "lexical: BM25 over the documents, kept in step with every kind of write" {
     try testing.expectEqualStrings("the\nquick\n日本\n本語\n日本語\n", try h.value(mpTokens, &.{"The Quick 日本語"}));
 }
 
+test "subspace Tier 1 query parity matches full exact scan byte-for-byte" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.value(mpOpen, &.{ "s", "1" });
+    const a = h.arena.allocator();
+
+    const dim = 128;
+    const n = 4500;
+    const rank_k = 20;
+    var prng = std.Random.DefaultPrng.init(777);
+    const rng = prng.random();
+    const basis_true = try a.alloc(f32, rank_k * dim);
+    for (basis_true) |*x| x.* = rng.floatNorm(f32);
+
+    var vec: [dim]f32 = undefined;
+    var w = codec.Writer.init(a);
+    try w.int(u32, n);
+    try w.int(u32, dim);
+    for (0..n) |i| {
+        var id_buf: [16]u8 = undefined;
+        try w.blob(try std.fmt.bufPrint(&id_buf, "r{d}", .{i}));
+        try w.blob(if (i % 4 == 0) "{\"g\":1}" else "{\"g\":2}");
+        try w.blob("");
+        @memset(&vec, 0);
+        for (0..rank_k) |c| {
+            const cw = rng.floatNorm(f32) / @as(f32, @floatFromInt(c + 1));
+            for (0..dim) |d| vec[d] += cw * basis_true[c * dim + d];
+        }
+        for (&vec) |*x| x.* += 0.04 * rng.floatNorm(f32);
+        try w.floats(&vec);
+    }
+    _ = try h.value(mpUpsert, &.{ "s", "add", w.slice() });
+
+    // Mix of in-subspace queries, out-of-subspace random queries, and outlier queries.
+    const nq = 12;
+    var qw = codec.Writer.init(a);
+    try qw.int(u32, nq);
+    try qw.int(u32, dim);
+    for (0..nq) |i| {
+        if (i % 4 == 3) {
+            // Pure out-of-subspace query -> forces Tier 1 miss -> Tier 2 fallback!
+            for (&vec) |*x| x.* = rng.floatNorm(f32);
+        } else {
+            @memset(&vec, 0);
+            for (0..rank_k) |c| {
+                const cw = rng.floatNorm(f32) / @as(f32, @floatFromInt(c + 1));
+                for (0..dim) |d| vec[d] += cw * basis_true[c * dim + d];
+            }
+            for (&vec) |*x| x.* += 0.04 * rng.floatNorm(f32);
+            if (i == 5) vec[0] += 8.0; // spike query
+        }
+        try qw.floats(&vec);
+    }
+    const q = qw.slice();
+
+    // Trigger background subspace build and wait for it to finish.
+    const col = try index.acquire(&h.store, "s");
+    _ = try h.value(mpQuery, &.{ "s", "0", "10", "", "", q });
+    while (col.sub_pending.load(.acquire) != 0) {
+        wormdb.core.compat.Futex.timedWait(&col.sub_pending, 1, 10_000_000);
+    }
+    try testing.expect(col.sub.ready);
+
+    // Live write & delete after subspace is built must keep exact parity.
+    var extra = codec.Writer.init(a);
+    try extra.int(u32, 1);
+    try extra.int(u32, dim);
+    try extra.blob("live_new");
+    try extra.blob("{\"g\":1}");
+    try extra.blob("");
+    for (&vec, 0..) |*x, d| x.* = basis_true[d];
+    try extra.floats(&vec);
+    _ = try h.value(mpUpsert, &.{ "s", "add", extra.slice() });
+    _ = try h.value(mpDelete, &.{ "s", "", try h.idList(&.{ "r0", "r4", "r8" }) });
+
+    const saved_min = coarse.min_rows;
+    defer coarse.min_rows = saved_min;
+    for ([_][]const u8{ "", "{\"g\":1}" }) |where| {
+        for ([_][]const u8{ "1", "10", "75" }) |k| {
+            coarse.min_rows = std.math.maxInt(usize);
+            const full = try h.value(mpQuery, &.{ "s", "0", k, where, "", q });
+            coarse.min_rows = 0;
+            const sub_ans = try h.value(mpQuery, &.{ "s", "0", k, where, "", q });
+            try testing.expectEqualSlices(u8, full, sub_ans);
+        }
+    }
+}
+
 test {
     _ = coarse;
     _ = codec;
@@ -3052,4 +3786,5 @@ test {
     _ = lexicon;
     _ = pool;
     _ = stamp;
+    _ = subspace;
 }

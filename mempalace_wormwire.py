@@ -118,6 +118,7 @@ Run
 from __future__ import annotations
 
 import atexit
+import codecs
 import hashlib
 import json
 import logging
@@ -184,12 +185,22 @@ START_TIMEOUT = 60.0
 _SAFE_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _U32 = struct.Struct("<I")
 _U32BE = struct.Struct(">I")
+_F32 = struct.Struct("<f")
 _FRAME = struct.Struct(">BI")
 _GET_HEAD = struct.Struct("<IBQI")
 _RECENT_HEAD = struct.Struct("<IBBQII")
 _QUERY_HEAD = struct.Struct("<II")
 _OPEN_REPLY = struct.Struct("<IQ")
 _U64 = struct.Struct("<Q")
+_F32_LE = np.dtype("<f4")
+_FLAG_BYTES = FLAG.encode("utf-8")
+_COMPACT_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=False, allow_nan=False, separators=(",", ":")
+).encode
+_JSON_DECODE = json.JSONDecoder().decode
+_UTF8_DECODE = codecs.utf_8_decode
+_EXEC_PREFIX_CACHE: dict[tuple[str, int], bytes] = {}
+_FLOAT_PACKERS: dict[int, object] = {}
 
 CMD_EXEC = 0x09
 RES_OK, RES_VALUE, RES_NULL, RES_ERR = 0x00, 0x01, 0x02, 0x03
@@ -209,13 +220,41 @@ class WormDBProcedureError(BackendError):
 # ---------------------------------------------------------------------------
 
 
-def _exec_payload(name: str, args) -> bytes:
-    raw_name = name.encode()
-    parts = [_U32BE.pack(len(raw_name)), raw_name, _U32BE.pack(len(args))]
+def _exec_prefix(name: str, argc: int) -> bytes:
+    key = (name, argc)
+    cached = _EXEC_PREFIX_CACHE.get(key)
+    if cached is None:
+        raw_name = name.encode()
+        cached = _U32BE.pack(len(raw_name)) + raw_name + _U32BE.pack(argc)
+        _EXEC_PREFIX_CACHE[key] = cached
+    return cached
+
+
+def _exec_frame(name: str, args) -> bytes:
+    """Encode a complete WormWire CMD_EXEC frame in one pass (1 copy)."""
+    prefix = _exec_prefix(name, len(args))
+    parts = [b"", prefix]
+    payload_len = len(prefix)
+    pack = _U32BE.pack
     for arg in args:
         if isinstance(arg, str):
             arg = arg.encode()
-        parts.append(_U32BE.pack(len(arg)))
+        n = len(arg)
+        parts.append(pack(n))
+        parts.append(arg)
+        payload_len += 4 + n
+    parts[0] = _FRAME.pack(CMD_EXEC, payload_len)
+    return b"".join(parts)
+
+
+def _exec_payload(name: str, args) -> bytes:
+    prefix = _exec_prefix(name, len(args))
+    parts = [prefix]
+    pack = _U32BE.pack
+    for arg in args:
+        if isinstance(arg, str):
+            arg = arg.encode()
+        parts.append(pack(len(arg)))
         parts.append(arg)
     return b"".join(parts)
 
@@ -269,7 +308,9 @@ def _connect(host: str, port: int, within: float) -> socket.socket:
 
 
 class _Wire:
-    """One WormWire connection."""
+    """One WormWire connection with a persistent read buffer (1 recv per small reply)."""
+
+    _RBUF_SIZE = 65536
 
     def __init__(
         self, host: str, port: int, timeout: float = 120.0, connect_within: Optional[float] = None
@@ -278,11 +319,86 @@ class _Wire:
         self.sock.settimeout(timeout)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.sendall(b"WW")
+        self._rbuf = bytearray(self._RBUF_SIZE)
+        self._rview = memoryview(self._rbuf)
+        self._rpos = 0
+        self._rend = 0
+
+    def request_raw(self, frame: bytes):
+        self.sock.sendall(frame)
+        return self._read_reply()
 
     def request(self, command: int, payload: bytes):
         self.sock.sendall(_FRAME.pack(command, len(payload)) + payload)
-        code, size = _FRAME.unpack(self._read(5))
-        return code, self._read(size)
+        return self._read_reply()
+
+    def _read_reply(self):
+        # Pull the 5-byte header + reply body together into the 64 KiB read buffer
+        # so small replies complete in a single recv_into syscall.
+        sock = self.sock
+        rview = self._rview
+        rpos = self._rpos
+        rend = self._rend
+        if rend - rpos < 5:
+            if rpos > 0:
+                rem = rend - rpos
+                if rem > 0:
+                    self._rbuf[:rem] = self._rbuf[rpos:rend]
+                rpos = 0
+                rend = rem
+            while rend < 5:
+                n = sock.recv_into(rview[rend:], self._RBUF_SIZE - rend)
+                if n == 0:
+                    raise ConnectionError("WormDB closed the connection")
+                rend += n
+        code, size = _FRAME.unpack_from(self._rbuf, rpos)
+        rpos += 5
+        if size == 0:
+            if rpos == rend:
+                rpos = rend = 0
+            self._rpos, self._rend = rpos, rend
+            return code, b""
+
+        avail = rend - rpos
+        if avail >= size:
+            out = bytes(rview[rpos : rpos + size])
+            rpos += size
+            if rpos == rend:
+                rpos = rend = 0
+            self._rpos, self._rend = rpos, rend
+            return code, out
+
+        if size <= self._RBUF_SIZE:
+            if rpos > 0:
+                if avail > 0:
+                    self._rbuf[:avail] = self._rbuf[rpos:rend]
+                rpos = 0
+                rend = avail
+            while rend < size:
+                n = sock.recv_into(rview[rend:], self._RBUF_SIZE - rend)
+                if n == 0:
+                    raise ConnectionError("WormDB closed the connection")
+                rend += n
+            out = bytes(rview[:size])
+            rpos = size
+            if rpos == rend:
+                rpos = rend = 0
+            self._rpos, self._rend = rpos, rend
+            return code, out
+
+        buf = bytearray(size)
+        view = memoryview(buf)
+        got = avail
+        if got > 0:
+            view[:got] = rview[rpos:rend]
+        self._rpos = 0
+        self._rend = 0
+        while got < size:
+            n = sock.recv_into(view[got:], size - got)
+            if n == 0:
+                raise ConnectionError("WormDB closed the connection")
+            got += n
+        return code, bytes(buf)
 
     def _read(self, size: int) -> bytes:
         if size == 0:
@@ -527,6 +643,17 @@ class _Link:
             wire.close()
             self._local.wire = None
 
+    def request_raw(self, frame: bytes):
+        if self.closed:
+            raise BackendClosedError("WormWireBackend has been closed")
+        try:
+            return self._wire().request_raw(frame)
+        except (OSError, struct.error):
+            self._drop_wire()
+            if self.data_dir is not None:
+                self._attach()
+            return self._wire().request_raw(frame)
+
     def request(self, command: int, payload: bytes):
         if self.closed:
             raise BackendClosedError("WormWireBackend has been closed")
@@ -542,7 +669,15 @@ class _Link:
             return self._wire().request(command, payload)
 
     def exec(self, name: str, *args) -> Optional[bytes]:
-        code, payload = self.request(CMD_EXEC, _exec_payload(name, args))
+        code, payload = self.request_raw(_exec_frame(name, args))
+        if code == RES_VALUE:
+            return payload
+        if code in (RES_OK, RES_NULL):
+            return None
+        raise _typed_error(name, payload.decode("utf-8", "replace"))
+
+    def exec_frame(self, name: str, frame: bytes) -> Optional[bytes]:
+        code, payload = self.request_raw(frame)
         if code == RES_VALUE:
             return payload
         if code in (RES_OK, RES_NULL):
@@ -647,23 +782,48 @@ def _filter_json(where) -> str:
 def _metadata_json(meta) -> bytes:
     """Metadata as compact JSON. Plain metadata (string keys, JSON values) is
     serialized in one pass; anything else takes the shared per-key coercion."""
-    if meta and all(type(key) is str for key in meta):
+    if not meta:
+        return b"{}"
+    if all(type(key) is str for key in meta):
         try:
-            return json.dumps(
-                meta, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-            ).encode("utf-8")
+            return _COMPACT_JSON_ENCODE(meta).encode("utf-8")
         except (TypeError, ValueError):
             pass
-    return json.dumps(
-        jsonable_metadata(meta), ensure_ascii=False, allow_nan=False, separators=(",", ":")
-    ).encode("utf-8")
+    return _COMPACT_JSON_ENCODE(jsonable_metadata(meta)).encode("utf-8")
+
+
+def _pack_vectors(embeddings, what: str):
+    """Return ``(nrows, dim, raw_f32_le_bytes_or_mv)`` for a 2-D embedding matrix.
+
+    Fast-paths Python ``list[list[float]]`` via a cached ``struct.Struct('<{dim}f')``
+    packer (~3x faster than ``np.asarray`` on nested lists), falling back cleanly
+    to ``_matrix`` for NumPy arrays, non-list sequences, or validation errors.
+    """
+    if isinstance(embeddings, list) and embeddings and type(embeddings[0]) is list:
+        dim = len(embeddings[0])
+        if dim > 0:
+            packer = _FLOAT_PACKERS.get(dim)
+            if packer is None:
+                packer = struct.Struct(f"<{dim}f").pack
+                _FLOAT_PACKERS[dim] = packer
+            try:
+                if len(embeddings) == 1:
+                    return 1, dim, packer(*embeddings[0])
+                return len(embeddings), dim, b"".join(packer(*row) for row in embeddings)
+            except (struct.error, TypeError):
+                pass
+    matrix = np.ascontiguousarray(_matrix(embeddings, what), dtype=_F32_LE)
+    return matrix.shape[0], matrix.shape[1], memoryview(matrix).cast("B")
 
 
 def _matrix(embeddings, what: str) -> np.ndarray:
-    try:
-        matrix = np.asarray(embeddings, dtype="<f4")
-    except (ValueError, TypeError) as exc:
-        raise DimensionMismatchError(f"wormdb {what} mixes embedding dimensions") from exc
+    if isinstance(embeddings, np.ndarray) and embeddings.dtype == _F32_LE:
+        matrix = embeddings
+    else:
+        try:
+            matrix = np.asarray(embeddings, dtype=_F32_LE)
+        except (ValueError, TypeError) as exc:
+            raise DimensionMismatchError(f"wormdb {what} mixes embedding dimensions") from exc
     if matrix.ndim != 2 or matrix.shape[1] == 0:
         raise DimensionMismatchError(f"wormdb {what} must be non-empty vectors of one dimension")
     return matrix
@@ -672,7 +832,7 @@ def _matrix(embeddings, what: str) -> np.ndarray:
 class _Rows:
     """Columns parsed out of an ``mp_get`` / ``mp_query`` reply."""
 
-    __slots__ = ("ids", "raw_metas", "docs", "embeddings", "distances")
+    __slots__ = ("ids", "raw_metas", "docs", "embeddings", "distances", "may_have_escaped")
 
     def __init__(self):
         self.ids: list = []
@@ -680,38 +840,82 @@ class _Rows:
         self.docs: list = []
         self.embeddings: list = []
         self.distances: list = []
+        self.may_have_escaped: bool = False
 
-    def parse(self, buf: bytes, pos: int, count: int, flags: int, dim: int, scored: bool) -> int:
+    def parse(
+        self,
+        buf: bytes,
+        pos: int,
+        count: int,
+        flags: int,
+        dim: int,
+        scored: bool,
+        *,
+        need_ids: bool = True,
+        check_escaped: bool = True,
+    ) -> int:
         unpack = _U32.unpack_from
         want_meta, want_docs, want_emb = flags & INC_META, flags & INC_DOCS, flags & INC_EMB
+        if want_meta and check_escaped and not self.may_have_escaped:
+            if _FLAG_BYTES in buf or b"\\u" in buf:
+                self.may_have_escaped = True
+        if want_meta and not want_docs and not want_emb and not scored and not need_ids:
+            # Fast path for get_all_metadata: skip ID decoding and use zero-copy slices.
+            view = memoryview(buf)
+            append_meta = self.raw_metas.append
+            empty_obj = b"{}"
+            for _ in range(count):
+                (id_size,) = unpack(buf, pos)
+                pos += 4 + id_size
+                (size,) = unpack(buf, pos)
+                pos += 4
+                if size:
+                    append_meta(view[pos : pos + size])
+                    pos += size
+                else:
+                    append_meta(empty_obj)
+            return pos
+        view = memoryview(buf) if want_meta else None
+        unpack_f32 = _F32.unpack_from
+        empty_obj = b"{}"
+        ids_append = self.ids.append
+        meta_append = self.raw_metas.append
+        docs_append = self.docs.append
+        emb_append = self.embeddings.append
+        dist_append = self.distances.append
+        emb_stride = 4 * dim
         for _ in range(count):
             (size,) = unpack(buf, pos)
             pos += 4
-            self.ids.append(buf[pos : pos + size].decode("utf-8"))
+            if need_ids:
+                ids_append(buf[pos : pos + size].decode("utf-8"))
             pos += size
             if scored:
-                self.distances.append(struct.unpack_from("<f", buf, pos)[0])
+                dist_append(unpack_f32(buf, pos)[0])
                 pos += 4
             if want_meta:
                 (size,) = unpack(buf, pos)
                 pos += 4
-                self.raw_metas.append(buf[pos : pos + size])
-                pos += size
+                if size:
+                    meta_append(view[pos : pos + size])
+                    pos += size
+                else:
+                    meta_append(empty_obj)
             if want_docs:
                 (size,) = unpack(buf, pos)
                 pos += 4
-                self.docs.append(buf[pos : pos + size].decode("utf-8"))
+                docs_append(buf[pos : pos + size].decode("utf-8"))
                 pos += size
             if want_emb:
-                self.embeddings.append(np.frombuffer(buf, dtype="<f4", count=dim, offset=pos))
-                pos += 4 * dim
+                emb_append(np.frombuffer(buf, dtype=_F32_LE, count=dim, offset=pos))
+                pos += emb_stride
         return pos
 
     def metadatas(self) -> list:
         """Stored metadata, parsed in one pass."""
         if not self.raw_metas:
             return []
-        return json.loads(b"[" + b",".join(raw or b"{}" for raw in self.raw_metas) + b"]")
+        return json.loads(b"[" + b",".join(self.raw_metas) + b"]")
 
 
 def _decode(docs: list, metas: list) -> bool:
@@ -738,6 +942,9 @@ class WormWireCollection(BaseCollection):
         self._palace_path = palace_path
         self._name = collection_name
         self._ns = ns
+        ns_bytes = ns.encode("utf-8")
+        self._ns_arg = _U32BE.pack(len(ns_bytes)) + ns_bytes
+        self._count_frame = _exec_frame("mp_count", (ns_bytes,))
 
     def _exec(self, procedure: str, *args) -> Optional[bytes]:
         if self._backend._closed or self._link.closed:
@@ -762,15 +969,27 @@ class WormWireCollection(BaseCollection):
         if not ids:
             self._exec("mp_count")  # still report a closed backend / missing collection
             return
-        matrix = _matrix(embeddings, "batch")
-        dim = matrix.shape[1]
+        _, dim, vec_raw = _pack_vectors(embeddings, "batch")
+        vec_stride = dim * 4
+        vec_mv = memoryview(vec_raw)
         pack = _U32.pack
-        rows, size = [], 0
+        mode_bytes = mode.encode("ascii")
+        mode_arg = _U32BE.pack(len(mode_bytes)) + mode_bytes
+        exec_head = _exec_prefix("mp_upsert", 3) + self._ns_arg + mode_arg
+        # Reserve 3 leading slots: [wire_hdr, exec_head, batch_len_hdr, count_dim_hdr, ...]
+        chunks: list = [b"", exec_head, b"", b""]
+        nrows, size = 0, 0
         for i, doc_id in enumerate(ids):
             raw_id = _id_bytes(doc_id)
             meta = _metadata_json(metadatas[i])
             document = (documents[i] or "").encode("utf-8")
-            row = b"".join(
+            row_len = 12 + len(raw_id) + len(meta) + len(document) + vec_stride
+            if nrows and size + row_len > BATCH_BYTES:
+                self._send_upsert_chunks(chunks, nrows, dim, size, len(exec_head))
+                chunks = [b"", exec_head, b"", b""]
+                nrows, size = 0, 0
+            v_off = i * vec_stride
+            chunks.extend(
                 (
                     pack(len(raw_id)),
                     raw_id,
@@ -778,18 +997,23 @@ class WormWireCollection(BaseCollection):
                     meta,
                     pack(len(document)),
                     document,
-                    matrix[i].tobytes(),
+                    vec_mv[v_off : v_off + vec_stride],
                 )
             )
-            if rows and size + len(row) > BATCH_BYTES:
-                self._send_batch(mode, dim, rows)
-                rows, size = [], 0
-            rows.append(row)
-            size += len(row)
-        self._send_batch(mode, dim, rows)
+            nrows += 1
+            size += row_len
+        self._send_upsert_chunks(chunks, nrows, dim, size, len(exec_head))
 
-    def _send_batch(self, mode: str, dim: int, rows: list) -> None:
-        self._exec("mp_upsert", mode, b"".join([_U32.pack(len(rows)), _U32.pack(dim), *rows]))
+    def _send_upsert_chunks(
+        self, chunks: list, nrows: int, dim: int, rows_bytes: int, head_len: int
+    ) -> None:
+        if self._backend._closed or self._link.closed:
+            raise BackendClosedError("WormWireBackend has been closed")
+        batch_len = 8 + rows_bytes
+        chunks[0] = _FRAME.pack(CMD_EXEC, head_len + 4 + batch_len)
+        chunks[2] = _U32BE.pack(batch_len)
+        chunks[3] = _QUERY_HEAD.pack(nrows, dim)
+        self._link.exec_frame("mp_upsert", b"".join(chunks))
 
     def add(self, *, documents, ids, metadatas=None, embeddings=None) -> None:
         self._write(documents, ids, metadatas, embeddings, mode="add")
@@ -864,9 +1088,21 @@ class WormWireCollection(BaseCollection):
     # -- reads -------------------------------------------------------------
 
     def count(self) -> int:
-        return _U64.unpack(self._exec("mp_count"))[0]
+        if self._backend._closed or self._link.closed:
+            raise BackendClosedError("WormWireBackend has been closed")
+        return _U64.unpack(self._link.exec_frame("mp_count", self._count_frame))[0]
 
-    def _fetch(self, flags: int, *, ids=None, where=None, pushed_doc=None, limit=None, offset=0):
+    def _fetch(
+        self,
+        flags: int,
+        *,
+        ids=None,
+        where=None,
+        pushed_doc=None,
+        limit=None,
+        offset=0,
+        need_ids: bool = True,
+    ):
         """Run ``mp_get``, following pages. Returns ``(_Rows, dim)``."""
         rows = _Rows()
         ids_blob = _blob_list(_known_ids(ids)) if ids is not None else b""
@@ -888,7 +1124,7 @@ class WormWireCollection(BaseCollection):
                 ids_blob,
             )
             count, more, cursor, dim = _GET_HEAD.unpack_from(reply, 0)
-            rows.parse(reply, _GET_HEAD.size, count, flags, dim, scored=False)
+            rows.parse(reply, _GET_HEAD.size, count, flags, dim, scored=False, need_ids=need_ids)
             if not more:
                 return rows, dim
             skip = 0
@@ -940,7 +1176,8 @@ class WormWireCollection(BaseCollection):
     def _get_result(rows: _Rows, spec: _IncludeSpec, metas: Optional[list] = None) -> GetResult:
         if metas is None:
             metas = rows.metadatas()
-            _decode(rows.docs, metas)
+            if rows.may_have_escaped:
+                _decode(rows.docs, metas)
         return GetResult(
             ids=rows.ids,
             documents=rows.docs if spec.documents else [],
@@ -952,9 +1189,32 @@ class WormWireCollection(BaseCollection):
 
     def get_all_metadata(self, where=None) -> list:
         validate_where(where)
-        rows, _ = self._fetch(INC_META, where=where)
+        if getattr(self, "_has_meta_array", True):
+            where_json = _filter_json(where)
+            cursor = 0
+            metas: list = []
+            try:
+                while True:
+                    reply = self._exec("mp_meta_array", str(cursor), where_json)
+                    _, more, cursor, _ = _GET_HEAD.unpack_from(reply, 0)
+                    chunk = _JSON_DECODE(_UTF8_DECODE(memoryview(reply)[_GET_HEAD.size:])[0])
+                    if _FLAG_BYTES in reply or b"\\u" in reply:
+                        _decode([], chunk)
+                    if not metas:
+                        metas = chunk
+                    else:
+                        metas.extend(chunk)
+                    if not more:
+                        return metas
+            except WormDBProcedureError as exc:
+                if "unknown" in str(exc).lower() or "not found" in str(exc).lower():
+                    self._has_meta_array = False
+                else:
+                    raise
+        rows, _ = self._fetch(INC_META, where=where, need_ids=False)
         metas = rows.metadatas()
-        _decode([], metas)
+        if rows.may_have_escaped:
+            _decode([], metas)
         return metas
 
     def get_all_rows(self, where=None, include=None) -> GetResult:
@@ -1069,7 +1329,8 @@ class WormWireCollection(BaseCollection):
         rows = _Rows()
         rows.parse(reply, _QUERY_HEAD.size, count, flags, dim, scored=True)
         metas = rows.metadatas()
-        _decode(rows.docs, metas)
+        if rows.may_have_escaped:
+            _decode(rows.docs, metas)
         return LexicalResult(
             hits=[
                 LexicalHit(id=doc_id, document=document, metadata=meta, score=float(score))
@@ -1111,7 +1372,7 @@ class WormWireCollection(BaseCollection):
         validate_where(where)
         validate_where(where_document)
         spec = _IncludeSpec.resolve(include, default_distances=True)
-        queries = _matrix(query_embeddings, "query")
+        q_count, q_dim, q_raw = _pack_vectors(query_embeddings, "query")
         n_results = max(0, int(n_results))
 
         flags = INC_EMB if spec.embeddings else 0
@@ -1120,27 +1381,55 @@ class WormWireCollection(BaseCollection):
         if spec.documents:
             flags |= INC_DOCS
         pushed = document_filter_candidate(where_document) if where_document else None
+        q_bytes = q_raw if type(q_raw) is bytes else bytes(q_raw)
         reply = self._exec(
             "mp_query",
             str(flags),
             str(n_results),
             _filter_json(where),
             json.dumps(pushed, ensure_ascii=False) if pushed else "",
-            b"".join([_U32.pack(queries.shape[0]), _U32.pack(queries.shape[1]), queries.tobytes()]),
+            _QUERY_HEAD.pack(q_count, q_dim) + q_bytes,
         )
         nq, dim = _QUERY_HEAD.unpack_from(reply, 0)
         pos = _QUERY_HEAD.size
+        reply_may_escape = bool((flags & INC_META) and (_FLAG_BYTES in reply or b"\\u" in reply))
         results, exact = [], not where_document or pushed == where_document
-        for _ in range(nq):
+        if nq == 1:
             (count,) = _U32.unpack_from(reply, pos)
             rows = _Rows()
-            pos = rows.parse(reply, pos + 4, count, flags, dim, scored=True)
+            pos = rows.parse(reply, pos + 4, count, flags, dim, scored=True, check_escaped=False)
             metas = rows.metadatas()
-            if _decode(rows.docs, metas) and where_document:
+            if reply_may_escape and _decode(rows.docs, metas) and where_document:
                 exact = False
             results.append((rows, metas))
+        else:
+            parsed_rows = []
+            counts = []
+            all_raw_metas: list = []
+            for _ in range(nq):
+                (count,) = _U32.unpack_from(reply, pos)
+                rows = _Rows()
+                pos = rows.parse(reply, pos + 4, count, flags, dim, scored=True, check_escaped=False)
+                parsed_rows.append(rows)
+                counts.append(len(rows.raw_metas))
+                if rows.raw_metas:
+                    all_raw_metas.extend(rows.raw_metas)
+            all_metas = (
+                _JSON_DECODE(_UTF8_DECODE(b"[" + b",".join(all_raw_metas) + b"]")[0])
+                if all_raw_metas
+                else []
+            )
+            off = 0
+            for rows, mcount in zip(parsed_rows, counts):
+                metas = all_metas[off : off + mcount]
+                off += mcount
+                if reply_may_escape and _decode(rows.docs, metas) and where_document:
+                    exact = False
+                results.append((rows, metas))
         if not exact:
-            results = self._query_decoded(queries, n_results, where, where_document, pushed, flags)
+            results = self._query_decoded(
+                _matrix(query_embeddings, "query"), n_results, where, where_document, pushed, flags
+            )
 
         return QueryResult(
             ids=[rows.ids for rows, _ in results],
