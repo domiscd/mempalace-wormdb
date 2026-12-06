@@ -8,5 +8,5 @@
         // is built and tested against (see README, "The engine").
         .wormdb = .{ .path = "deps/wormdb" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "deps/wormdb" },
+    .paths = .{ "build.zig", "build.zig.zon", "LICENSE", "src", "deps/wormdb" },
 }

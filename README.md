@@ -146,3 +146,12 @@ server runs, and no `Store.inSnapshot` means the index copies every vector.
 - On Windows about one fold in 150 that replaces a snapshot written a second earlier
   waits two to three seconds in the rename. Reads and writes carry on; a server told
   to stop in that time waits.
+
+## License
+
+MIT, see [LICENSE](LICENSE). MemPalace and WormDB are MIT too; the engine in
+`deps/wormdb` keeps its own license and third-party notices.
+
+`src/unicode_tables.zig` is generated from the Unicode Character Database
+(Unicode 16.0.0, through Python's `unicodedata`), which Unicode, Inc. publishes
+under the [Unicode License v3](https://www.unicode.org/license.txt).
