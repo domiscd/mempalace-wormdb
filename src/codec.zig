@@ -50,7 +50,7 @@ pub const Reader = struct {
 };
 
 pub const Writer = struct {
-    list: std.ArrayListUnmanaged(u8) = .empty,
+    list: std.ArrayList(u8) = .empty,
     alloc: std.mem.Allocator,
 
     pub fn init(alloc: std.mem.Allocator) Writer {

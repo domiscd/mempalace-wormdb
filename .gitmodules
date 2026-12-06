@@ -1,4 +1,4 @@
 [submodule "deps/wormdb"]
 	path = deps/wormdb
 	url = https://github.com/domiscd/wormdb.git
-	branch = mempalace-integration
+	branch = mempalace-zig18-perf

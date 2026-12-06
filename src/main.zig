@@ -157,6 +157,22 @@ fn publish(temp: []const u8, final: []const u8, body: []const u8) !void {
         defer compat.File.close(file);
         try compat.File.writeAll(file, body);
     }
+    if (comptime builtin.os.tag == .windows) {
+        // MoveFileExW closes its kernel handle before returning, avoiding the
+        // brief GENERIC_WRITE sharing-violation window in Zig's dirRenameWindows.
+        const MoveFileExW = @extern(
+            *const fn ([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) c_int,
+            .{ .name = "MoveFileExW", .library_name = "kernel32" },
+        );
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        var old_w: [std.fs.max_path_bytes + 1]u16 = undefined;
+        var new_w: [std.fs.max_path_bytes + 1]u16 = undefined;
+        const old_len = try std.unicode.utf8ToUtf16Le(&old_w, temp);
+        old_w[old_len] = 0;
+        const new_len = try std.unicode.utf8ToUtf16Le(&new_w, final);
+        new_w[new_len] = 0;
+        if (MoveFileExW(@ptrCast(&old_w), @ptrCast(&new_w), MOVEFILE_REPLACE_EXISTING) != 0) return;
+    }
     try compat.Dir.rename(compat.cwd(), temp, final);
 }
 

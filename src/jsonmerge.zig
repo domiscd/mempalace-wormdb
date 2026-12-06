@@ -74,7 +74,7 @@ fn valueEnd(text: []const u8, at: usize) Error!usize {
 
 /// The top-level members of a JSON object, in order. Empty text and `null`
 /// read as an empty object.
-fn members(a: std.mem.Allocator, text: []const u8, out: *std.ArrayListUnmanaged(Member)) Error!void {
+fn members(a: std.mem.Allocator, text: []const u8, out: *std.ArrayList(Member)) Error!void {
     var i = skipSpace(text, 0);
     if (i == text.len) return;
     if (std.mem.eql(u8, std.mem.trim(u8, text, " \t\r\n"), "null")) return;
@@ -111,7 +111,7 @@ fn sameKey(a: std.mem.Allocator, x: []const u8, y: []const u8) Error!bool {
     return std.mem.eql(u8, dx, dy);
 }
 
-fn put(a: std.mem.Allocator, list: *std.ArrayListUnmanaged(Member), m: Member) Error!void {
+fn put(a: std.mem.Allocator, list: *std.ArrayList(Member), m: Member) Error!void {
     for (list.items) |*have| {
         if (try sameKey(a, have.key, m.key)) {
             have.value = m.value;
@@ -124,22 +124,22 @@ fn put(a: std.mem.Allocator, list: *std.ArrayListUnmanaged(Member), m: Member) E
 /// `base` with every member of `patch` applied. Returns `base` itself when
 /// the patch changes nothing. Scratch memory and the result come from `a`.
 pub fn merge(a: std.mem.Allocator, base: []const u8, patch: []const u8) Error![]const u8 {
-    var patch_members: std.ArrayListUnmanaged(Member) = .empty;
+    var patch_members: std.ArrayList(Member) = .empty;
     try members(a, patch, &patch_members);
     if (patch_members.items.len == 0) return base;
 
-    var raw: std.ArrayListUnmanaged(Member) = .empty;
+    var raw: std.ArrayList(Member) = .empty;
     try members(a, base, &raw);
     // A key written twice keeps its first place and its last value, as it
     // does when a JSON parser reads it into a dictionary.
-    var merged: std.ArrayListUnmanaged(Member) = .empty;
+    var merged: std.ArrayList(Member) = .empty;
     try merged.ensureTotalCapacity(a, raw.items.len + patch_members.items.len);
     for (raw.items) |m| try put(a, &merged, m);
     for (patch_members.items) |m| try put(a, &merged, m);
 
     var size: usize = 2;
     for (merged.items) |m| size += m.key.len + 1 + m.value.len + 1;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     try out.ensureTotalCapacity(a, size);
     out.appendAssumeCapacity('{');
     for (merged.items, 0..) |m, n| {
