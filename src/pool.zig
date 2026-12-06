@@ -1,21 +1,23 @@
-//! Helper threads, so one procedure call can use several cores.
+//! Helper threads, so one or more concurrent procedure calls can share cores.
 //!
 //! WormDB runs a procedure on its connection's thread and gives it no way to
-//! fan work out, so the domain keeps a few helpers of its own. They serve one
-//! job at a time: a caller that finds them busy does its work alone, on its
-//! own thread, exactly as it would without this file.
+//! fan work out, so the domain keeps a pool of helper threads. Up to
+//! `MAX_FG_JOBS` foreground requests can fan out concurrently, splitting the
+//! helpers smoothly across active queries instead of serializing behind one
+//! global busy flag.
 //!
 //! A job is a function called once per part. Parts are claimed one by one, so
 //! fast and slow cores each take what they can finish.
 //!
-//! Work nobody is waiting for (`runInBackground`) lets go of the helpers when
-//! a request arrives: the parts in hand are finished, the request takes
-//! every helper, and the background work carries on where it stopped.
+//! Work nobody is waiting for (`runInBackground`) runs in its own low-priority
+//! slot: foreground requests start immediately without waiting, and helpers
+//! always pick foreground work ahead of background work.
 
 const std = @import("std");
 const wormdb = @import("wormdb");
 
 const Futex = wormdb.core.compat.Futex;
+const Mutex = wormdb.core.compat.Mutex;
 const Atomic = std.atomic.Value;
 
 /// `slot` identifies the calling thread (0 = the job's own caller), for
@@ -23,41 +25,39 @@ const Atomic = std.atomic.Value;
 pub const Work = *const fn (ctx: *anyopaque, part: usize, slot: usize) void;
 
 pub const MAX_THREADS = 16;
+const MAX_FG_JOBS = 4;
+const BG_JOB = MAX_FG_JOBS;
+const TOTAL_JOBS = MAX_FG_JOBS + 1;
+const FG_MASK: u32 = (@as(u32, 1) << MAX_FG_JOBS) - 1;
+const BG_MASK: u32 = @as(u32, 1) << BG_JOB;
 
-/// Threads a job may run on, the caller included. Set before the first job.
-var wanted: usize = 0;
-var spawned: usize = 0;
-var busy: Atomic(bool) = .init(false);
+const Job = struct {
+    busy: Atomic(bool) align(64) = .init(false),
+    open: Atomic(bool) = .init(false),
+    inside: Atomic(u32) = .init(0),
+    done: Atomic(u32) = .init(0),
+    next_part: Atomic(usize) = .init(0),
+    work: Work = undefined,
+    ctx: *anyopaque = undefined,
+    parts: usize = 0,
+    job_slots: usize = 0,
+    is_bg: bool = false,
+    yield_from: usize = 0,
+};
 
-// The job in flight. Written by its caller before `open` is raised and left
-// alone until every helper has checked out.
-var job_work: Work = undefined;
-var job_ctx: *anyopaque = undefined;
-var job_parts: usize = 0;
-/// Slots the job may use. A helper spawned before `configure` lowered the
-/// count has a slot at or above this and sits the job out.
-var job_slots: usize = 0;
-var next_part: Atomic(usize) = .init(0);
-var open: Atomic(bool) = .init(false);
-var inside: Atomic(u32) = .init(0);
+var jobs: [TOTAL_JOBS]Job = @splat(.{});
+var active_mask: Atomic(u32) = .init(0);
+
+/// Threads a job may run on, the caller included.
+var wanted: Atomic(usize) = .init(0);
+var spawned: Atomic(usize) = .init(0);
+var spawn_lock: Mutex = .{};
 var wake: Atomic(u32) = .init(0);
-var done: Atomic(u32) = .init(0);
 
-/// The job in flight is background work, which lets go when someone waits.
-var yielding: Atomic(bool) = .init(false);
-/// The part from which background work may let go: it finishes a few parts
-/// each time it has the helpers, however many callers are waiting.
-var yield_from: usize = 0;
-/// Callers waiting for background work to let go.
-var urgent: Atomic(u32) = .init(0);
-/// Counts every time the helpers are let go; who waits for them sleeps on it.
-var turn: Atomic(u32) = .init(0);
+/// Counts foreground/background releases so a waiting background job wakes promptly.
+var bg_turn: Atomic(u32) = .init(0);
 
-/// The longest a caller waits for background work to let go before doing its
-/// job alone: several parts' worth.
-const GIVE_WAY_NS: i128 = 4_000_000;
-/// The longest background work stands aside for waiting callers before it
-/// competes for the helpers like anyone else.
+/// The longest background work stands aside while foreground jobs are active.
 const STAND_ASIDE_NS: i128 = 2_000_000;
 
 /// Fix the number of threads a job may use (1 = never fan out). Without a
@@ -65,29 +65,50 @@ const STAND_ASIDE_NS: i128 = 2_000_000;
 /// bound by memory bandwidth long before it runs out of cores. Takes effect
 /// with the next job; not to be called while one runs.
 pub fn configure(threads: usize) void {
-    wanted = std.math.clamp(threads, 1, MAX_THREADS);
+    wanted.store(std.math.clamp(threads, 1, MAX_THREADS), .release);
 }
 
 pub fn slots() usize {
-    if (wanted == 0) configure(@min(8, std.Thread.getCpuCount() catch 1));
-    return wanted;
+    const w = wanted.load(.acquire);
+    if (w != 0) return w;
+    const def = std.math.clamp(@min(8, std.Thread.getCpuCount() catch 1), 1, MAX_THREADS);
+    _ = wanted.cmpxchgStrong(0, def, .acq_rel, .acquire);
+    return wanted.load(.acquire);
+}
+
+fn ensureHelpers(target_slots: usize) void {
+    if (spawned.load(.acquire) + 1 >= target_slots) return;
+    spawn_lock.lock();
+    defer spawn_lock.unlock();
+    while (spawned.load(.monotonic) + 1 < target_slots) {
+        const next_slot = spawned.load(.monotonic) + 1;
+        const thread = std.Thread.spawn(wormdb.core.compat.thread_start, helper, .{next_slot}) catch break;
+        thread.detach();
+        spawned.store(next_slot, .release);
+    }
 }
 
 /// Call `work(ctx, part, slot)` for every part below `parts`; returns when all
 /// of them are done.
 pub fn run(ctx: *anyopaque, work: Work, parts: usize) void {
-    if (parts < 2 or slots() < 2 or !(take() or waitForBackground())) {
+    const s = slots();
+    if (parts < 2 or s < 2) {
         for (0..parts) |part| work(ctx, part, 0);
         return;
     }
-    defer release();
-    _ = fanOut(ctx, work, 0, parts);
+    const job_idx = claimForeground() orelse {
+        for (0..parts) |part| work(ctx, part, 0);
+        return;
+    };
+    defer releaseJob(job_idx);
+    _ = fanOut(job_idx, ctx, work, 0, parts, s, false, parts);
 }
 
 /// `run` for work nobody is waiting for: the same parts, on the same helpers,
-/// but any `run` that arrives meanwhile goes first.
+/// but any foreground `run` starts immediately and helpers serve it first.
 pub fn runInBackground(ctx: *anyopaque, work: Work, parts: usize) void {
-    if (parts < 2 or slots() < 2) {
+    const s = slots();
+    if (parts < 2 or s < 2) {
         for (0..parts) |part| work(ctx, part, 0);
         return;
     }
@@ -95,105 +116,139 @@ pub fn runInBackground(ctx: *anyopaque, work: Work, parts: usize) void {
     while (begin < parts) {
         const aside_until = wormdb.core.compat.nowNs() + STAND_ASIDE_NS;
         while (true) {
-            const seen = turn.load(.seq_cst);
+            const seen = bg_turn.load(.seq_cst);
             const waited = wormdb.core.compat.nowNs() >= aside_until;
-            if ((waited or urgent.load(.seq_cst) == 0) and take()) break;
-            Futex.timedWait(&turn, seen, 200_000);
+            const fg_active = (active_mask.load(.seq_cst) & FG_MASK) != 0;
+            if ((waited or !fg_active) and jobs[BG_JOB].busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) break;
+            Futex.timedWait(&bg_turn, seen, 200_000);
         }
-        yield_from = begin + slots() * 2;
-        yielding.store(true, .seq_cst);
-        begin = fanOut(ctx, work, begin, parts);
-        yielding.store(false, .seq_cst);
-        release();
+        const yield_from = begin + s * 2;
+        begin = fanOut(BG_JOB, ctx, work, begin, parts, s, true, yield_from);
+        releaseJob(BG_JOB);
     }
 }
 
-fn take() bool {
-    return busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null;
-}
-
-fn release() void {
-    busy.store(false, .release);
-    _ = turn.fetchAdd(1, .seq_cst);
-    Futex.wake(&turn, std.math.maxInt(u32));
-}
-
-/// The helpers are busy. If it is with background work, wait for it to let go
-/// and take them; false when they are busy with a job like the caller's own,
-/// or when the wait was not worth it.
-fn waitForBackground() bool {
-    if (!yielding.load(.seq_cst)) return false;
-    _ = urgent.fetchAdd(1, .seq_cst);
-    defer _ = urgent.fetchSub(1, .seq_cst);
-    const give_up = wormdb.core.compat.nowNs() + GIVE_WAY_NS;
-    while (true) {
-        const seen = turn.load(.seq_cst);
-        if (take()) return true;
-        if (wormdb.core.compat.nowNs() >= give_up) return false;
-        Futex.timedWait(&turn, seen, 200_000);
+fn claimForeground() ?usize {
+    for (0..MAX_FG_JOBS) |j| {
+        if (jobs[j].busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) return j;
     }
+    return null;
 }
 
-/// Parts `begin` to `end` on every thread; the caller holds the helpers.
-/// Returns the first part not done: `end`, unless the job let go early.
-fn fanOut(ctx: *anyopaque, work: Work, begin: usize, end: usize) usize {
-    while (spawned + 1 < wanted) {
-        const thread = std.Thread.spawn(wormdb.core.compat.thread_start, helper, .{spawned + 1}) catch break;
-        thread.detach();
-        spawned += 1;
-    }
+fn releaseJob(job_idx: usize) void {
+    jobs[job_idx].busy.store(false, .release);
+    _ = bg_turn.fetchAdd(1, .seq_cst);
+    Futex.wake(&bg_turn, std.math.maxInt(u32));
+}
 
-    job_work = work;
-    job_ctx = ctx;
-    job_parts = end;
-    job_slots = wanted;
-    next_part.store(begin, .seq_cst);
-    open.store(true, .seq_cst);
+/// Parts `begin` to `end` on the caller and available helpers; the caller owns `jobs[job_idx]`.
+/// Returns the first part not done: `end`, unless background work yielded early.
+fn fanOut(
+    job_idx: usize,
+    ctx: *anyopaque,
+    work: Work,
+    begin: usize,
+    end: usize,
+    job_slots: usize,
+    is_bg: bool,
+    yield_from: usize,
+) usize {
+    ensureHelpers(job_slots);
+
+    const job = &jobs[job_idx];
+    const bit: u32 = @as(u32, 1) << @intCast(job_idx);
+    job.work = work;
+    job.ctx = ctx;
+    job.parts = end;
+    job.job_slots = job_slots;
+    job.is_bg = is_bg;
+    job.yield_from = yield_from;
+    job.next_part.store(begin, .seq_cst);
+    job.open.store(true, .seq_cst);
+    _ = active_mask.fetchOr(bit, .seq_cst);
     _ = wake.fetchAdd(1, .seq_cst);
-    // Every helper: which ones a wake reaches is not ours to choose, and the
-    // ones without a part to take go straight back to sleep.
-    Futex.wake(&wake, @intCast(spawned));
+    const n_helpers = spawned.load(.acquire);
+    if (n_helpers > 0) Futex.wake(&wake, @intCast(n_helpers));
 
-    drain(0);
+    drainJob(job, 0);
 
-    // Every part is claimed. Close the job, then wait for the helpers still
-    // finishing one. A helper counts itself in before it looks at `open`, and
-    // this side lowers `open` before it reads the count: one of the two sees
-    // the other, so no helper touches the job after this returns.
-    open.store(false, .seq_cst);
-    while (true) {
-        const seen = done.load(.seq_cst);
-        if (inside.load(.seq_cst) == 0) break;
-        Futex.timedWait(&done, seen, 1_000_000);
+    // Every part is claimed (or background yielded). Close the job, then wait
+    // for any helpers still finishing a part.
+    job.open.store(false, .seq_cst);
+    const remaining = active_mask.fetchAnd(~bit, .seq_cst) & ~bit;
+    if (remaining != 0) {
+        // Another foreground or background job is still open: wake any helpers
+        // that parked while this job was draining its final parts.
+        _ = wake.fetchAdd(1, .seq_cst);
+        if (n_helpers > 0) Futex.wake(&wake, @intCast(n_helpers));
     }
-    return @min(next_part.load(.seq_cst), end);
+    while (true) {
+        const seen = job.done.load(.seq_cst);
+        if (job.inside.load(.seq_cst) == 0) break;
+        Futex.timedWait(&job.done, seen, 1_000_000);
+    }
+    return @min(job.next_part.load(.seq_cst), end);
 }
 
-fn drain(slot: usize) void {
+inline fn bgShouldYield(job: *const Job) bool {
+    return job.is_bg and (active_mask.load(.monotonic) & FG_MASK) != 0 and
+        job.next_part.load(.monotonic) >= job.yield_from;
+}
+
+fn drainJob(job: *Job, slot: usize) void {
     while (true) {
-        // Background work stops taking parts while a caller waits for the helpers.
-        if (yielding.load(.monotonic) and urgent.load(.monotonic) != 0 and
-            next_part.load(.monotonic) >= yield_from) return;
-        const part = next_part.fetchAdd(1, .seq_cst);
-        if (part >= job_parts) return;
-        job_work(job_ctx, part, slot);
+        if (bgShouldYield(job)) return;
+        // For helpers working on a background job, drop out immediately if a foreground job arrives.
+        if (slot != 0 and job.is_bg and (active_mask.load(.monotonic) & FG_MASK) != 0) return;
+        const part = job.next_part.fetchAdd(1, .seq_cst);
+        if (part >= job.parts) return;
+        job.work(job.ctx, part, slot);
     }
+}
+
+fn pickJob(slot: usize) ?usize {
+    const mask = active_mask.load(.seq_cst);
+    if (mask == 0) return null;
+
+    const fg = mask & FG_MASK;
+    if (fg != 0) {
+        // Spread helpers across concurrent foreground jobs by starting at `slot % MAX_FG_JOBS`.
+        var k: usize = 0;
+        while (k < MAX_FG_JOBS) : (k += 1) {
+            const idx = (slot + k) & (MAX_FG_JOBS - 1);
+            if ((fg & (@as(u32, 1) << @intCast(idx))) == 0) continue;
+            const job = &jobs[idx];
+            if (slot < job.job_slots and job.open.load(.seq_cst) and job.next_part.load(.monotonic) < job.parts) {
+                return idx;
+            }
+        }
+    }
+
+    if ((mask & BG_MASK) != 0) {
+        const job = &jobs[BG_JOB];
+        if (slot < job.job_slots and job.open.load(.seq_cst) and !bgShouldYield(job) and job.next_part.load(.monotonic) < job.parts) {
+            return BG_JOB;
+        }
+    }
+    return null;
 }
 
 fn helper(slot: usize) void {
-    var seen: u32 = 0;
     while (true) {
-        const now = wake.load(.seq_cst);
-        if (now == seen) {
-            Futex.timedWait(&wake, seen, 1_000_000_000);
+        const seen = wake.load(.seq_cst);
+        const job_idx = pickJob(slot) orelse {
+            Futex.wait(&wake, seen);
             continue;
+        };
+        const job = &jobs[job_idx];
+        _ = job.inside.fetchAdd(1, .seq_cst);
+        if (job.open.load(.seq_cst) and slot < job.job_slots) {
+            drainJob(job, slot);
         }
-        seen = now;
-        _ = inside.fetchAdd(1, .seq_cst);
-        if (open.load(.seq_cst) and slot < job_slots) drain(slot);
-        _ = inside.fetchSub(1, .seq_cst);
-        _ = done.fetchAdd(1, .seq_cst);
-        Futex.wake(&done, 1);
+        if (job.inside.fetchSub(1, .seq_cst) == 1) {
+            _ = job.done.fetchAdd(1, .seq_cst);
+            Futex.wake(&job.done, 1);
+        }
     }
 }
 

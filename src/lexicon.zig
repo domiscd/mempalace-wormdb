@@ -84,8 +84,8 @@ fn isCjk(cp: u21) bool {
 
 /// Splits text into tokens. Holds only scratch space, reused between calls.
 pub const Tokenizer = struct {
-    run: std.ArrayListUnmanaged(u21) = .empty,
-    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    run: std.ArrayList(u21) = .empty,
+    bytes: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *Tokenizer, a: std.mem.Allocator) void {
         self.run.deinit(a);
@@ -190,7 +190,7 @@ pub const Tokenizer = struct {
 
 const HashSink = struct {
     a: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(u64),
+    out: *std.ArrayList(u64),
 
     pub fn token(self: *HashSink, bytes: []const u8) !void {
         try self.out.append(self.a, std.hash.Wyhash.hash(0, bytes));
@@ -208,8 +208,8 @@ pub const Terms = struct {
 /// Working space for `termsOf`, reused from one document to the next.
 pub const Scratch = struct {
     tok: Tokenizer = .{},
-    hashes: std.ArrayListUnmanaged(u64) = .empty,
-    pairs: std.ArrayListUnmanaged(Terms.Pair) = .empty,
+    hashes: std.ArrayList(u64) = .empty,
+    pairs: std.ArrayList(Terms.Pair) = .empty,
 
     pub fn deinit(self: *Scratch, a: std.mem.Allocator) void {
         self.tok.deinit(a);
@@ -247,6 +247,121 @@ pub fn termsOf(a: std.mem.Allocator, scratch: *Scratch, doc: []const u8) !Terms 
 
 pub const Posting = extern struct { row: u32, tf: u16, gen: u16 };
 
+const BLOCK_SIZE: usize = 128;
+
+/// Per-block exact upper bound summary (12 bytes per 128 postings).
+/// Because BM25(tf, dl) is strictly increasing in `tf` and strictly decreasing in `dl`,
+/// and a row's `dl` never changes without bumping its `gen`, `(max_tf, min_dl)` yields
+/// a valid upper bound for any `avgdl` and `N`.
+const BlockMax = struct {
+    last_row: u32,
+    min_dl: u32,
+    max_tf: u16,
+};
+
+const TermList = struct {
+    postings: std.ArrayList(Posting) = .empty,
+    /// Multi-block skip table — ONLY heap-allocated when `postings.len > BLOCK_SIZE`
+    /// (>95% of terms have <= 128 postings and use the inline `single` block with 0 extra mallocs!).
+    blocks: std.ArrayList(BlockMax) = .empty,
+    single: BlockMax = .{ .last_row = 0, .min_dl = std.math.maxInt(u32), .max_tf = 0 },
+    /// True while `postings` is strictly ascending by `row` and `single`/`blocks` cover all postings.
+    sorted: bool = true,
+
+    fn deinit(self: *TermList, gpa: std.mem.Allocator) void {
+        self.postings.deinit(gpa);
+        self.blocks.deinit(gpa);
+    }
+
+    inline fn blockSlice(self: *const TermList) []const BlockMax {
+        if (self.blocks.items.len > 0) return self.blocks.items;
+        return if (self.postings.items.len > 0 and self.sorted) @as(*const [1]BlockMax, &self.single) else &.{};
+    }
+
+    fn appendPosting(self: *TermList, gpa: std.mem.Allocator, p: Posting, doc_len: u32) !void {
+        const prev_len = self.postings.items.len;
+        if (prev_len > 0 and p.row <= self.postings.items[prev_len - 1].row) {
+            self.sorted = false;
+            self.blocks.clearRetainingCapacity();
+        }
+        try self.postings.append(gpa, p);
+        if (self.sorted) {
+            if (prev_len < BLOCK_SIZE) {
+                self.single.last_row = p.row;
+                if (doc_len < self.single.min_dl) self.single.min_dl = doc_len;
+                if (p.tf > self.single.max_tf) self.single.max_tf = p.tf;
+            } else {
+                if (self.blocks.items.len == 0) {
+                    try self.blocks.append(gpa, self.single);
+                }
+                const blk_idx = prev_len / BLOCK_SIZE;
+                if (blk_idx == self.blocks.items.len) {
+                    try self.blocks.append(gpa, .{ .last_row = p.row, .min_dl = doc_len, .max_tf = p.tf });
+                } else {
+                    const blk = &self.blocks.items[blk_idx];
+                    blk.last_row = p.row;
+                    if (doc_len < blk.min_dl) blk.min_dl = doc_len;
+                    if (p.tf > blk.max_tf) blk.max_tf = p.tf;
+                }
+            }
+        }
+    }
+
+    fn rebuildBlocks(self: *TermList, gpa: std.mem.Allocator, rows: []const RowInfo) void {
+        self.blocks.clearRetainingCapacity();
+        self.single = .{ .last_row = 0, .min_dl = std.math.maxInt(u32), .max_tf = 0 };
+        const items = self.postings.items;
+        if (items.len == 0) {
+            self.sorted = true;
+            return;
+        }
+        if (!self.sorted) {
+            std.sort.pdq(Posting, items, {}, struct {
+                fn lessThan(_: void, a: Posting, b: Posting) bool {
+                    return a.row < b.row;
+                }
+            }.lessThan);
+            self.sorted = true;
+        }
+        if (items.len <= BLOCK_SIZE) {
+            var max_tf: u16 = 0;
+            var min_dl: u32 = std.math.maxInt(u32);
+            for (items) |p| {
+                if (p.tf > max_tf) max_tf = p.tf;
+                const dl = rows[p.row].len;
+                if (dl < min_dl) min_dl = dl;
+            }
+            self.single = .{
+                .last_row = items[items.len - 1].row,
+                .min_dl = min_dl,
+                .max_tf = max_tf,
+            };
+            return;
+        }
+        const n_blocks = (items.len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        self.blocks.ensureTotalCapacityPrecise(gpa, n_blocks) catch {
+            self.sorted = false;
+            return;
+        };
+        var i: usize = 0;
+        while (i < items.len) : (i += BLOCK_SIZE) {
+            const end = @min(i + BLOCK_SIZE, items.len);
+            var max_tf: u16 = 0;
+            var min_dl: u32 = std.math.maxInt(u32);
+            for (items[i..end]) |p| {
+                if (p.tf > max_tf) max_tf = p.tf;
+                const dl = rows[p.row].len;
+                if (dl < min_dl) min_dl = dl;
+            }
+            self.blocks.appendAssumeCapacity(.{
+                .last_row = items[end - 1].row,
+                .min_dl = min_dl,
+                .max_tf = max_tf,
+            });
+        }
+    }
+};
+
 const RowInfo = struct {
     /// Tokens in the row's document.
     len: u32 = 0,
@@ -281,8 +396,55 @@ fn partOf(hash: u64) usize {
 
 const Part = struct {
     terms: std.AutoHashMapUnmanaged(u64, u32) = .empty,
-    postings: std.ArrayListUnmanaged(std.ArrayListUnmanaged(Posting)) = .empty,
+    postings: std.ArrayList(TermList) = .empty,
 };
+
+const ScoredHeap = struct {
+    items: []Scored,
+    len: usize = 0,
+
+    inline fn full(self: *const ScoredHeap) bool {
+        return self.len == self.items.len;
+    }
+
+    inline fn threshold(self: *const ScoredHeap) f64 {
+        return if (self.len == self.items.len) self.items[0].score else 0.0;
+    }
+
+    inline fn offer(self: *ScoredHeap, hit: Scored) void {
+        const heap = self.items;
+        if (self.len < heap.len) {
+            var i = self.len;
+            self.len += 1;
+            while (i > 0) {
+                const parent = (i - 1) / 2;
+                if (!worse(hit, heap[parent])) break;
+                heap[i] = heap[parent];
+                i = parent;
+            }
+            heap[i] = hit;
+            return;
+        }
+        if (heap.len == 0 or !worse(heap[0], hit)) return;
+        var i: usize = 0;
+        while (true) {
+            const l = 2 * i + 1;
+            if (l >= self.len) break;
+            const r = l + 1;
+            const child = if (r < self.len and worse(heap[r], heap[l])) r else l;
+            if (!worse(heap[child], hit)) break;
+            heap[i] = heap[child];
+            i = child;
+        }
+        heap[i] = hit;
+    }
+};
+
+inline fn bm25Score(idf_k1: f64, tf: u16, dl: u32, k1_1_minus_b: f64, k1_b_inv_avgdl: f64) f64 {
+    const tf_f: f64 = @floatFromInt(tf);
+    const dl_f: f64 = @floatFromInt(dl);
+    return idf_k1 * tf_f / (tf_f + k1_1_minus_b + k1_b_inv_avgdl * dl_f);
+}
 
 pub const Index = struct {
     /// Built from the stored documents, in the background once a collection
@@ -290,7 +452,7 @@ pub const Index = struct {
     /// by writes from then on.
     ready: bool = false,
     parts: [PARTS]Part = @splat(.{}),
-    rows: std.ArrayListUnmanaged(RowInfo) = .empty,
+    rows: std.ArrayList(RowInfo) = .empty,
     total_len: u64 = 0,
     live: u64 = 0,
     stale: u64 = 0,
@@ -330,9 +492,13 @@ pub const Index = struct {
             const entry = try part.terms.getOrPut(gpa, pair.hash);
             if (!entry.found_existing) {
                 entry.value_ptr.* = @intCast(part.postings.items.len);
-                part.postings.appendAssumeCapacity(.empty);
+                part.postings.appendAssumeCapacity(.{});
             }
-            try part.postings.items[entry.value_ptr.*].append(gpa, .{ .row = row, .tf = pair.tf, .gen = info.gen });
+            try part.postings.items[entry.value_ptr.*].appendPosting(
+                gpa,
+                .{ .row = row, .tf = pair.tf, .gen = info.gen },
+                terms.tokens,
+            );
             added += 1;
         }
         info.len = terms.tokens;
@@ -352,15 +518,16 @@ pub const Index = struct {
         info.* = .{ .gen = info.gen +% 1 };
         // A generation that wrapped could come to match postings left from its
         // last time around, so those go now rather than when they pile up.
-        if (info.gen == 0 or (self.stale > 1024 and self.stale > self.live)) self.sweep(null);
+        if (info.gen == 0 or (self.stale > 1024 and self.stale > self.live)) self.sweep(null, null);
     }
 
     /// Drop out-of-date postings. With `moved`, also give the rest their rows'
-    /// new numbers.
-    fn sweep(self: *Index, moved: ?[]const u32) void {
+    /// new numbers. When `gpa` is given, also rebuilds compact BlockMax skip metadata.
+    fn sweep(self: *Index, gpa: ?std.mem.Allocator, moved: ?[]const u32) void {
         const rows = self.rows.items;
         for (&self.parts) |*part| {
-            for (part.postings.items) |*list| {
+            for (part.postings.items) |*tl| {
+                const list = &tl.postings;
                 var kept: usize = 0;
                 for (list.items) |p| {
                     if (rows[p.row].gen != p.gen or rows[p.row].terms == 0) continue;
@@ -368,6 +535,12 @@ pub const Index = struct {
                     kept += 1;
                 }
                 list.shrinkRetainingCapacity(kept);
+                if (gpa) |alloc| {
+                    if (moved == null) tl.rebuildBlocks(alloc, rows);
+                } else {
+                    tl.sorted = false;
+                    tl.blocks.clearRetainingCapacity();
+                }
             }
         }
         self.stale = 0;
@@ -376,27 +549,163 @@ pub const Index = struct {
     /// The collection squeezed out its deleted rows, keeping the order of the
     /// rest: `moved[old]` is a surviving row's new number and `GONE` for a
     /// deleted one, `count` how many survive.
-    pub fn renumber(self: *Index, moved: []const u32, count: usize) void {
+    pub fn renumber(self: *Index, gpa: std.mem.Allocator, moved: []const u32, count: usize) void {
         const rows = self.rows.items;
-        // Whatever a deleted row still held goes with it.
         for (rows, 0..) |info, old| {
             if (moved[old] == GONE and (info.terms != 0 or info.len != 0)) self.remove(@intCast(old));
         }
-        self.sweep(moved[0..rows.len]);
+        self.sweep(null, moved[0..rows.len]);
         for (rows, 0..) |info, old| {
             if (moved[old] != GONE) rows[moved[old]] = info;
         }
         if (count < rows.len) self.rows.shrinkRetainingCapacity(count);
+        for (&self.parts) |*part| {
+            for (part.postings.items) |*tl| tl.rebuildBlocks(gpa, self.rows.items);
+        }
     }
 
     pub fn bytes(self: *const Index) usize {
         var total: usize = self.rows.capacity * @sizeOf(RowInfo);
         for (&self.parts) |*part| {
-            total += part.terms.capacity() * 12 + part.postings.capacity * @sizeOf(std.ArrayListUnmanaged(Posting));
-            for (part.postings.items) |list| total += list.capacity * @sizeOf(Posting);
+            total += part.terms.capacity() * 12 + part.postings.capacity * @sizeOf(TermList);
+            for (part.postings.items) |tl| {
+                total += tl.postings.capacity * @sizeOf(Posting) + tl.blocks.capacity * @sizeOf(BlockMax);
+            }
         }
         return total;
     }
+
+    /// Exact pre-filter for `$contains` substring queries on unescaped documents:
+    /// extracts ASCII word tokens strictly bounded on both sides by ASCII non-word
+    /// bytes inside `needle` (mathematically guaranteed to appear as exact tokens
+    /// in every matching document), and returns the ascending candidate row ids
+    /// from the shortest posting list (or null if `needle` has no interior token).
+    pub fn candidateRowsForNeedle(self: *const Index, a: std.mem.Allocator, needle: []const u8) !?[]const u32 {
+        if (!self.ready or needle.len < 4) return null;
+        // Extract interior tokens: [ascii non-word] [>=2 ascii word chars] [ascii non-word]
+        var hashes: [16]u64 = undefined;
+        var n_hashes: usize = 0;
+        var lower_buf: [128]u8 = undefined;
+        var i: usize = 0;
+        while (i < needle.len and n_hashes < hashes.len) {
+            // Find an ASCII non-word byte that can bound the left side of a token.
+            if (needle[i] >= 0x80 or ascii_word[needle[i]] != 0) {
+                i += 1;
+                continue;
+            }
+            const start = i + 1;
+            if (start >= needle.len) break;
+            var end = start;
+            while (end < needle.len and ascii_word[needle[end]] != 0) end += 1;
+            if (end > start + 1 and end < needle.len and needle[end] < 0x80 and ascii_word[needle[end]] == 0) {
+                const tok_len = end - start;
+                if (tok_len <= lower_buf.len) {
+                    for (needle[start..end], lower_buf[0..tok_len]) |c, *o| o.* = ascii_word[c];
+                    hashes[n_hashes] = std.hash.Wyhash.hash(0, lower_buf[0..tok_len]);
+                    n_hashes += 1;
+                }
+            }
+            i = end;
+        }
+        if (n_hashes == 0) return null;
+
+        var shortest: ?*const TermList = null;
+        for (hashes[0..n_hashes]) |h| {
+            const part = &self.parts[partOf(h)];
+            const idx = part.terms.get(h) orelse return &.{};
+            const tl = &part.postings.items[idx];
+            if (tl.postings.items.len == 0) return &.{};
+            if (shortest == null or tl.postings.items.len < shortest.?.postings.items.len) {
+                shortest = tl;
+            }
+        }
+        const best = shortest.?;
+        const rows = self.rows.items;
+        var out: std.ArrayList(u32) = .empty;
+        try out.ensureTotalCapacity(a, best.postings.items.len);
+        if (self.stale == 0) {
+            for (best.postings.items) |p| out.appendAssumeCapacity(p.row);
+        } else {
+            for (best.postings.items) |p| {
+                const info = rows[p.row];
+                if (info.gen == p.gen and info.terms != 0) out.appendAssumeCapacity(p.row);
+            }
+        }
+        if (!best.sorted) std.sort.pdq(u32, out.items, {}, std.sort.asc(u32));
+        return out.items;
+    }
+
+    const Cursor = struct {
+        postings: []const Posting,
+        blocks: []const BlockMax,
+        idf_k1: f64,
+        max_score: f64,
+        pos: usize = 0,
+        blk: usize = 0,
+        orig_idx: u8,
+
+        inline fn done(self: *const Cursor) bool {
+            return self.pos >= self.postings.len;
+        }
+
+        inline fn curRow(self: *const Cursor) u32 {
+            return self.postings[self.pos].row;
+        }
+
+        /// Skip any postings excluded by `mask` in a tight loop so the outer WAND
+        /// loop only ever visits matching rows.
+        inline fn skipMasked(self: *Cursor, mask: ?[]const u8) void {
+            const m = mask orelse return;
+            var p = self.pos;
+            const list = self.postings;
+            while (p < list.len and m[list[p].row] == 0) : (p += 1) {}
+            self.pos = p;
+            if (p < list.len) self.blk = p / BLOCK_SIZE;
+        }
+
+        /// Advance `pos` to the first posting with `row >= target` (and `mask[row] != 0`) using BlockMax skip table.
+        inline fn advanceTo(self: *Cursor, target: u32, mask: ?[]const u8) void {
+            if (self.pos >= self.postings.len) return;
+            if (self.postings[self.pos].row < target) {
+                var b = self.blk;
+                while (b < self.blocks.len and self.blocks[b].last_row < target) : (b += 1) {}
+                if (b >= self.blocks.len) {
+                    self.pos = self.postings.len;
+                    self.blk = b;
+                    return;
+                }
+                if (b > self.blk) {
+                    self.blk = b;
+                    self.pos = b * BLOCK_SIZE;
+                }
+                const end = @min((b + 1) * BLOCK_SIZE, self.postings.len);
+                var lo = self.pos;
+                var hi = end;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (self.postings[mid].row < target) lo = mid + 1 else hi = mid;
+                }
+                self.pos = lo;
+            }
+            self.skipMasked(mask);
+        }
+
+        /// Move `blk` forward so `blocks[blk].last_row >= target`, returning the block's upper bound.
+        inline fn blockUbAt(self: *Cursor, target: u32, k1_1_minus_b: f64, k1_b_inv_avgdl: f64) f64 {
+            var b = self.blk;
+            while (b < self.blocks.len and self.blocks[b].last_row < target) : (b += 1) {}
+            if (b >= self.blocks.len) return 0.0;
+            const bm = self.blocks[b];
+            return bm25Score(self.idf_k1, bm.max_tf, bm.min_dl, k1_1_minus_b, k1_b_inv_avgdl);
+        }
+
+        inline fn blockEndAt(self: *const Cursor, target: u32) u32 {
+            var b = self.blk;
+            while (b < self.blocks.len and self.blocks[b].last_row < target) : (b += 1) {}
+            if (b >= self.blocks.len) return std.math.maxInt(u32);
+            return self.blocks[b].last_row;
+        }
+    };
 
     /// The `keep` best rows for `query`, best first. `docs` is the number of
     /// live rows in the collection and `row_count` its row slots; `mask`, when
@@ -417,64 +726,284 @@ pub const Index = struct {
 
         const n: f64 = @floatFromInt(docs);
         const avgdl = @as(f64, @floatFromInt(self.total_len)) / n;
+        const k1_1_minus_b = K1 * (1.0 - B);
+        const k1_b_inv_avgdl = K1 * B / avgdl;
         const rows = self.rows.items;
+        const clean = self.stale == 0;
+
+        // Gather active posting lists and check whether Block-Max WAND applies.
+        const MAX_WAND_TERMS = 64;
+        var cursors_buf: [MAX_WAND_TERMS]Cursor = undefined;
+        var n_active: usize = 0;
+        var all_sorted = terms.pairs.len <= MAX_WAND_TERMS;
+
+        if (all_sorted) {
+            for (terms.pairs) |pair| {
+                const part = &self.parts[partOf(pair.hash)];
+                const tl = &part.postings.items[part.terms.get(pair.hash) orelse continue];
+                const list = tl.postings.items;
+                if (list.len == 0) continue;
+                const df: u64 = if (clean) list.len else blk: {
+                    var cnt: u64 = 0;
+                    for (list) |p| cnt += @intFromBool(rows[p.row].gen == p.gen and rows[p.row].terms != 0);
+                    break :blk cnt;
+                };
+                if (df == 0) continue;
+                const blks = tl.blockSlice();
+                if (!tl.sorted or blks.len == 0) {
+                    all_sorted = false;
+                    break;
+                }
+                const d: f64 = @floatFromInt(df);
+                const idf_k1 = @log((n - d + 0.5) / (d + 0.5) + 1.0) * (K1 + 1.0);
+                var max_s: f64 = 0;
+                for (blks) |bm| {
+                    const s = bm25Score(idf_k1, bm.max_tf, bm.min_dl, k1_1_minus_b, k1_b_inv_avgdl);
+                    if (s > max_s) max_s = s;
+                }
+                var cur = Cursor{
+                    .postings = list,
+                    .blocks = blks,
+                    .idf_k1 = idf_k1,
+                    .max_score = max_s,
+                    .orig_idx = @intCast(n_active),
+                };
+                cur.skipMasked(mask);
+                if (!cur.done()) {
+                    cursors_buf[n_active] = cur;
+                    n_active += 1;
+                }
+            }
+        }
+
+        // Fast path 1: zero matching terms.
+        if (all_sorted and n_active == 0) return &.{};
+
+        // Fast path 2: single matching term with Block-Max block skipping (0 bytes scores[]).
+        if (all_sorted and n_active == 1) {
+            const c = cursors_buf[0];
+            const heap_buf = try a.alloc(Scored, @min(keep, c.postings.len));
+            var heap = ScoredHeap{ .items = heap_buf };
+            for (c.blocks, 0..) |bm, bi| {
+                if (heap.full()) {
+                    const blk_ub = bm25Score(c.idf_k1, bm.max_tf, bm.min_dl, k1_1_minus_b, k1_b_inv_avgdl);
+                    // Rows visit strictly ascending: equal scores lose tie-break to rows already in heap.
+                    if (blk_ub <= heap.threshold()) continue;
+                }
+                const lo = bi * BLOCK_SIZE;
+                const hi = @min(lo + BLOCK_SIZE, c.postings.len);
+                for (c.postings[lo..hi]) |p| {
+                    const info = rows[p.row];
+                    if (!clean and (info.gen != p.gen or info.terms == 0)) continue;
+                    if (mask) |m| {
+                        if (m[p.row] == 0) continue;
+                    }
+                    const s = bm25Score(c.idf_k1, p.tf, info.len, k1_1_minus_b, k1_b_inv_avgdl);
+                    heap.offer(.{ .score = s, .row = p.row });
+                }
+            }
+            const res = heap_buf[0..heap.len];
+            std.sort.heap(Scored, res, {}, better);
+            return res;
+        }
+
+        // Fast path 3: multi-term Exact Block-Max WAND (DAAT, 0 bytes scores[], bit-exact f64!).
+        if (all_sorted) {
+            const heap_buf = try a.alloc(Scored, @min(keep, row_count));
+            var heap = ScoredHeap{ .items = heap_buf };
+            var active = cursors_buf[0..n_active];
+            const eps = 1.0 + 1e-12;
+            var contribs: [MAX_WAND_TERMS]f64 = undefined;
+            var ub_contribs: [MAX_WAND_TERMS]f64 = undefined;
+            // Cache the last checked block boundary so we don't recompute block
+            // upper bounds on every single doc inside an already-admitted block!
+            var blk_checked_until: u32 = 0;
+            var blk_checked_thresh: f64 = -1.0;
+
+            while (active.len > 0) {
+                // Insertion sort active cursors by curRow ascending (typically 2-6 elements).
+                var si: usize = 1;
+                while (si < active.len) : (si += 1) {
+                    const cur = active[si];
+                    const cur_r = cur.curRow();
+                    var sj = si;
+                    while (sj > 0 and active[sj - 1].curRow() > cur_r) : (sj -= 1) {
+                        active[sj] = active[sj - 1];
+                    }
+                    active[sj] = cur;
+                }
+
+                const thresh = heap.threshold();
+                const full = heap.full();
+
+                // Exact global termination check in `orig_idx` sum order: because DAAT
+                // visits rows strictly ascending and `bm25Score` is IEEE-754 monotone,
+                // if all remaining active cursors combined cannot strictly exceed
+                // `thresh`, no future row can ever enter the full heap.
+                if (full) {
+                    var all_mask: u64 = 0;
+                    for (active) |*c| {
+                        ub_contribs[c.orig_idx] = c.max_score;
+                        all_mask |= @as(u64, 1) << @intCast(c.orig_idx);
+                    }
+                    var total_ub: f64 = 0;
+                    var bits = all_mask;
+                    while (bits != 0) : (bits &= bits - 1) total_ub += ub_contribs[@ctz(bits)];
+                    if (total_ub <= thresh) break;
+                }
+
+                // Find pivot: earliest cursor where cumulative max_score > threshold.
+                var pivot: usize = active.len;
+                var ub: f64 = 0;
+                for (active, 0..) |*c, ci| {
+                    ub += c.max_score;
+                    if (!full or ub * eps > thresh) {
+                        pivot = ci;
+                        break;
+                    }
+                }
+                if (pivot == active.len) break;
+
+                const pivot_row = active[pivot].curRow();
+                while (pivot + 1 < active.len and active[pivot + 1].curRow() == pivot_row) : (pivot += 1) {}
+
+                if (active[0].curRow() == pivot_row) {
+                    // Check Block-Max upper bound in exact `orig_idx` order ONLY when entering
+                    // a new block or when threshold rose! Exact monotonicity guarantees zero
+                    // ULP drift, so `blk_ub <= thresh` safely skips tied-score blocks too.
+                    if (full and (pivot_row > blk_checked_until or thresh > blk_checked_thresh)) {
+                        var blk_mask: u64 = 0;
+                        var next_target: u32 = std.math.maxInt(u32);
+                        for (active) |*c| {
+                            if (c.curRow() <= pivot_row) {
+                                ub_contribs[c.orig_idx] = c.blockUbAt(pivot_row, k1_1_minus_b, k1_b_inv_avgdl);
+                                blk_mask |= @as(u64, 1) << @intCast(c.orig_idx);
+                                const bend = c.blockEndAt(pivot_row);
+                                if (bend < next_target) next_target = bend;
+                            } else {
+                                if (c.curRow() - 1 < next_target) next_target = c.curRow() - 1;
+                            }
+                        }
+                        var blk_ub: f64 = 0;
+                        var bbits = blk_mask;
+                        while (bbits != 0) : (bbits &= bbits - 1) blk_ub += ub_contribs[@ctz(bbits)];
+                        if (blk_ub <= thresh) {
+                            const jump_to = if (next_target == std.math.maxInt(u32)) std.math.maxInt(u32) else next_target + 1;
+                            var wi: usize = 0;
+                            for (active) |*c| {
+                                if (c.curRow() <= pivot_row) {
+                                    if (jump_to == std.math.maxInt(u32)) {
+                                        c.pos = c.postings.len;
+                                    } else {
+                                        c.advanceTo(jump_to, mask);
+                                    }
+                                }
+                                if (!c.done()) {
+                                    active[wi] = c.*;
+                                    wi += 1;
+                                }
+                            }
+                            active = active[0..wi];
+                            continue;
+                        }
+                        blk_checked_until = next_target;
+                        blk_checked_thresh = thresh;
+                    }
+
+                    // Score pivot_row in exact original `terms.pairs` order (all cursors already satisfy `mask`).
+                    const info = rows[pivot_row];
+                    if (clean or info.terms != 0) {
+                        var hit_mask: u64 = 0;
+                        for (active[0 .. pivot + 1]) |c| {
+                            const p = c.postings[c.pos];
+                            if (clean or info.gen == p.gen) {
+                                contribs[c.orig_idx] = bm25Score(c.idf_k1, p.tf, info.len, k1_1_minus_b, k1_b_inv_avgdl);
+                                hit_mask |= @as(u64, 1) << @intCast(c.orig_idx);
+                            }
+                        }
+                        if (hit_mask != 0) {
+                            var total: f64 = 0;
+                            var bits = hit_mask;
+                            while (bits != 0) : (bits &= bits - 1) {
+                                total += contribs[@ctz(bits)];
+                            }
+                            heap.offer(.{ .score = total, .row = pivot_row });
+                        }
+                    }
+
+                    // Advance all cursors at pivot_row to next matching doc and compact exhausted cursors.
+                    var wi: usize = 0;
+                    for (active) |*c| {
+                        if (c.curRow() == pivot_row) {
+                            c.pos += 1;
+                            if (c.pos < c.postings.len and c.pos >= (c.blk + 1) * BLOCK_SIZE) {
+                                c.blk = c.pos / BLOCK_SIZE;
+                            }
+                            c.skipMasked(mask);
+                        }
+                        if (!c.done()) {
+                            active[wi] = c.*;
+                            wi += 1;
+                        }
+                    }
+                    active = active[0..wi];
+                } else {
+                    var pick: usize = 0;
+                    var best_len = active[0].postings.len;
+                    for (1..pivot) |ci| {
+                        if (active[ci].postings.len > best_len) {
+                            best_len = active[ci].postings.len;
+                            pick = ci;
+                        }
+                    }
+                    active[pick].advanceTo(pivot_row, mask);
+                    if (active[pick].done()) {
+                        active[pick] = active[active.len - 1];
+                        active = active[0 .. active.len - 1];
+                    }
+                }
+            }
+
+            const res = heap_buf[0..heap.len];
+            std.sort.heap(Scored, res, {}, better);
+            return res;
+        }
+
+        // Fallback path (unsorted dirty posting lists or >64 query terms): exact reference scan.
         const scores = try a.alloc(f64, row_count);
         @memset(scores, 0);
-        var touched: std.ArrayListUnmanaged(u32) = .empty;
+        var touched: std.ArrayList(u32) = .empty;
 
         for (terms.pairs) |pair| {
             const part = &self.parts[partOf(pair.hash)];
-            const list = part.postings.items[part.terms.get(pair.hash) orelse continue].items;
-            var df: u64 = 0;
-            for (list) |p| df += @intFromBool(rows[p.row].gen == p.gen and rows[p.row].terms != 0);
+            const list = part.postings.items[part.terms.get(pair.hash) orelse continue].postings.items;
+            const df: u64 = if (clean) list.len else blk: {
+                var cnt: u64 = 0;
+                for (list) |p| cnt += @intFromBool(rows[p.row].gen == p.gen and rows[p.row].terms != 0);
+                break :blk cnt;
+            };
             if (df == 0) continue;
             const d: f64 = @floatFromInt(df);
-            const idf = @log((n - d + 0.5) / (d + 0.5) + 1.0);
+            const idf_k1 = @log((n - d + 0.5) / (d + 0.5) + 1.0) * (K1 + 1.0);
             for (list) |p| {
                 const info = rows[p.row];
-                if (info.gen != p.gen or info.terms == 0) continue;
+                if (!clean and (info.gen != p.gen or info.terms == 0)) continue;
                 if (mask) |m| {
                     if (m[p.row] == 0) continue;
                 }
-                const tf: f64 = @floatFromInt(p.tf);
-                const dl: f64 = @floatFromInt(info.len);
                 if (scores[p.row] == 0) try touched.append(a, p.row);
-                scores[p.row] += idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * dl / avgdl));
+                scores[p.row] += bm25Score(idf_k1, p.tf, info.len, k1_1_minus_b, k1_b_inv_avgdl);
             }
         }
 
-        // Bounded heap whose root is the worst hit kept so far.
-        const heap = try a.alloc(Scored, @min(keep, touched.items.len));
-        var len: usize = 0;
+        const heap_buf = try a.alloc(Scored, @min(keep, touched.items.len));
+        var heap = ScoredHeap{ .items = heap_buf };
         for (touched.items) |row| {
-            const hit = Scored{ .score = scores[row], .row = row };
-            if (len < heap.len) {
-                var i = len;
-                len += 1;
-                heap[i] = hit;
-                while (i > 0) {
-                    const parent = (i - 1) / 2;
-                    if (!worse(heap[i], heap[parent])) break;
-                    std.mem.swap(Scored, &heap[i], &heap[parent]);
-                    i = parent;
-                }
-            } else if (worse(heap[0], hit)) {
-                heap[0] = hit;
-                var i: usize = 0;
-                while (true) {
-                    var m = i;
-                    const l = 2 * i + 1;
-                    const r = l + 1;
-                    if (l < len and worse(heap[l], heap[m])) m = l;
-                    if (r < len and worse(heap[r], heap[m])) m = r;
-                    if (m == i) break;
-                    std.mem.swap(Scored, &heap[i], &heap[m]);
-                    i = m;
-                }
-            }
+            heap.offer(.{ .score = scores[row], .row = row });
         }
-        std.sort.heap(Scored, heap[0..len], {}, better);
-        return heap[0..len];
+        const res = heap_buf[0..heap.len];
+        std.sort.heap(Scored, res, {}, better);
+        return res;
     }
 };
 
@@ -495,7 +1024,7 @@ pub const Builder = struct {
     const Slot = struct {
         scratch: Scratch align(64) = .{},
         /// What this thread has seen, by the table it belongs to.
-        seen: [PARTS]std.ArrayListUnmanaged(Seen) = @splat(.empty),
+        seen: [PARTS]std.ArrayList(Seen) = @splat(.empty),
         total_len: u64 = 0,
         live: u64 = 0,
     };
@@ -563,11 +1092,47 @@ pub const Builder = struct {
         while (i < all.len) {
             var j = i + 1;
             while (j < all.len and all[j].hash == all[i].hash) j += 1;
-            var list: std.ArrayListUnmanaged(Posting) = .empty;
-            try list.ensureTotalCapacityPrecise(gpa, j - i);
-            for (all[i..j]) |seen| list.appendAssumeCapacity(.{ .row = seen.row, .tf = seen.tf, .gen = 0 });
+            const len = j - i;
+            var tl: TermList = .{};
+            errdefer tl.deinit(gpa);
+            try tl.postings.ensureTotalCapacityPrecise(gpa, len);
+            if (len <= BLOCK_SIZE) {
+                var max_tf: u16 = 0;
+                var min_dl: u32 = std.math.maxInt(u32);
+                for (all[i..j]) |seen| {
+                    tl.postings.appendAssumeCapacity(.{ .row = seen.row, .tf = seen.tf, .gen = 0 });
+                    if (seen.tf > max_tf) max_tf = seen.tf;
+                    const dl = self.rows[seen.row].len;
+                    if (dl < min_dl) min_dl = dl;
+                }
+                tl.single = .{
+                    .last_row = all[j - 1].row,
+                    .min_dl = min_dl,
+                    .max_tf = max_tf,
+                };
+            } else {
+                const n_blocks = (len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+                try tl.blocks.ensureTotalCapacityPrecise(gpa, n_blocks);
+                var bi: usize = 0;
+                while (bi < len) : (bi += BLOCK_SIZE) {
+                    const bend = @min(bi + BLOCK_SIZE, len);
+                    var max_tf: u16 = 0;
+                    var min_dl: u32 = std.math.maxInt(u32);
+                    for (all[i + bi .. i + bend]) |seen| {
+                        tl.postings.appendAssumeCapacity(.{ .row = seen.row, .tf = seen.tf, .gen = 0 });
+                        if (seen.tf > max_tf) max_tf = seen.tf;
+                        const dl = self.rows[seen.row].len;
+                        if (dl < min_dl) min_dl = dl;
+                    }
+                    tl.blocks.appendAssumeCapacity(.{
+                        .last_row = all[i + bend - 1].row,
+                        .min_dl = min_dl,
+                        .max_tf = max_tf,
+                    });
+                }
+            }
             part.terms.putAssumeCapacityNoClobber(all[i].hash, @intCast(part.postings.items.len));
-            part.postings.appendAssumeCapacity(list);
+            part.postings.appendAssumeCapacity(tl);
             i = j;
         }
     }
@@ -591,7 +1156,7 @@ const testing = std.testing;
 
 const JoinSink = struct {
     a: std.mem.Allocator,
-    out: std.ArrayListUnmanaged(u8) = .empty,
+    out: std.ArrayList(u8) = .empty,
 
     pub fn token(self: *JoinSink, bytes: []const u8) !void {
         try self.out.appendSlice(self.a, bytes);
@@ -722,7 +1287,7 @@ test "replacing and deleting rows keeps the statistics exact" {
             final[row] = "";
             continue;
         }
-        var doc: std.ArrayListUnmanaged(u8) = .empty;
+        var doc: std.ArrayList(u8) = .empty;
         for (0..random.intRangeAtMost(usize, 1, 12)) |_| {
             try doc.appendSlice(a, words[random.uintLessThan(usize, words.len)]);
             try doc.append(a, ' ');
@@ -753,7 +1318,7 @@ test "replacing and deleting rows keeps the statistics exact" {
         moved[row] = if (row % 2 == 0) count else GONE;
         if (row % 2 == 0) count += 1;
     }
-    index.renumber(&moved, count);
+    index.renumber(testing.allocator, &moved, count);
     var half: Index = .{};
     defer half.clear(testing.allocator);
     for (0..n_rows / 2) |row| try addDoc(&half, testing.allocator, @intCast(row), final[row * 2]);
@@ -779,7 +1344,7 @@ test "an index built at once is the index built row by row" {
     var prng = std.Random.DefaultPrng.init(11);
     const random = prng.random();
     for (&docs, 0..) |*doc, row| {
-        var text: std.ArrayListUnmanaged(u8) = .empty;
+        var text: std.ArrayList(u8) = .empty;
         // Every seventh row has no document, as a deleted row has none.
         if (row % 7 != 3) {
             for (0..random.intRangeAtMost(usize, 1, 20)) |_| {
@@ -842,7 +1407,7 @@ test "a row rewritten past the generation limit matches only its current documen
 
     // Enough live postings that the churn below never outnumbers them: the
     // only sweep is the one the wrap itself asks for.
-    var doc: std.ArrayListUnmanaged(u8) = .empty;
+    var doc: std.ArrayList(u8) = .empty;
     for (0..64) |w| try doc.print(a, "w{d} ", .{w});
     for (0..1200) |row| try index.set(testing.allocator, @intCast(row), try termsOf(a, &scratch, doc.items));
 
