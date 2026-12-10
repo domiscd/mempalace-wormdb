@@ -951,7 +951,7 @@ pub const Index = struct {
                     var pick: usize = 0;
                     var best_len = active[0].postings.len;
                     for (1..pivot) |ci| {
-                        if (active[ci].postings.len > best_len) {
+                        if (active[ci].curRow() < pivot_row and active[ci].postings.len > best_len) {
                             best_len = active[ci].postings.len;
                             pick = ci;
                         }
@@ -1425,4 +1425,30 @@ test "a row rewritten past the generation limit matches only its current documen
     try fresh.set(testing.allocator, churned, try termsOf(a, &scratch, "zz"));
     const want = try fresh.search(a, "zz", churned + 1, churned + 1, null, 10);
     try testing.expectEqual(want[0].score, hits[0].score);
+}
+
+test "multi-term WAND advances past tied pivot_row cursors without looping" {
+    // Regression test: when active[0].curRow() < pivot_row and another cursor
+    // in active[1..pivot] already sits at curRow() == pivot_row with a longer
+    // posting list than active[0], picking that cursor makes advanceTo(pivot_row)
+    // a no-op and loops forever.
+    var index: Index = .{};
+    defer index.clear(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Row 0 fills the keep=1 heap with a high score so rare1 alone cannot beat
+    // thresh; row 1 puts rare1 strictly before pivot_row=2 while common (long
+    // posting list) and rare2 both sit at row 2.
+    try addDoc(&index, testing.allocator, 0, "rare1 rare2");
+    try addDoc(&index, testing.allocator, 1, "rare1 filler1 filler2 filler3");
+    try addDoc(&index, testing.allocator, 2, "common rare2");
+    for (3..30) |row| {
+        try addDoc(&index, testing.allocator, @intCast(row), "common");
+    }
+
+    const hits = try index.search(a, "rare1 common rare2", 30, 30, null, 1);
+    try testing.expectEqual(@as(usize, 1), hits.len);
+    try testing.expectEqual(@as(u32, 0), hits[0].row);
 }
