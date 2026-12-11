@@ -503,15 +503,24 @@ def _append_only(path: str) -> int:
 
 def _server_binary() -> str:
     path = os.environ.get(SERVER_ENV)
-    if not path:
-        exe = "mempalace-wormdb.exe" if os.name == "nt" else "mempalace-wormdb"
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zig-out", "bin", exe)
-    if not os.path.isfile(path):
-        raise BackendError(
-            f"mempalace-wormdb server binary not found at {path}; build it with "
-            f"`zig build -Doptimize=ReleaseFast` or set {SERVER_ENV}"
-        )
-    return path
+    if path:
+        if not os.path.isfile(path):
+            raise BackendError(f"mempalace-wormdb server binary not found at {path} ({SERVER_ENV})")
+        return path
+    exe = "mempalace-wormdb.exe" if os.name == "nt" else "mempalace-wormdb"
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = (
+        os.path.join(here, "mempalace_wormdb_bin", exe),
+        os.path.join(here, "zig-out", "bin", exe),
+    )
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    raise BackendError(
+        f"mempalace-wormdb server binary not found (checked {', '.join(candidates)}); "
+        f"install a platform wheel of mempalace-wormdb, build it with "
+        f"`zig build -Doptimize=ReleaseFast`, or set {SERVER_ENV}"
+    )
 
 
 class _Link:
@@ -1197,7 +1206,7 @@ class WormWireCollection(BaseCollection):
                 while True:
                     reply = self._exec("mp_meta_array", str(cursor), where_json)
                     _, more, cursor, _ = _GET_HEAD.unpack_from(reply, 0)
-                    chunk = _JSON_DECODE(_UTF8_DECODE(memoryview(reply)[_GET_HEAD.size:])[0])
+                    chunk = _JSON_DECODE(_UTF8_DECODE(memoryview(reply)[_GET_HEAD.size :])[0])
                     if _FLAG_BYTES in reply or b"\\u" in reply:
                         _decode([], chunk)
                     if not metas:
@@ -1409,7 +1418,9 @@ class WormWireCollection(BaseCollection):
             for _ in range(nq):
                 (count,) = _U32.unpack_from(reply, pos)
                 rows = _Rows()
-                pos = rows.parse(reply, pos + 4, count, flags, dim, scored=True, check_escaped=False)
+                pos = rows.parse(
+                    reply, pos + 4, count, flags, dim, scored=True, check_escaped=False
+                )
                 parsed_rows.append(rows)
                 counts.append(len(rows.raw_metas))
                 if rows.raw_metas:
@@ -1634,14 +1645,32 @@ class WormWireBackend(BaseBackend):
         return os.path.isfile(os.path.join(path, MARKER_FILENAME))
 
 
-def register() -> None:
-    """Make ``wormwire`` selectable (``MEMPALACE_BACKEND=wormwire``).
+class WormDBBackend(WormWireBackend):
+    """User-facing alias for :class:`WormWireBackend` (``--backend wormdb``).
 
-    A real plugin would declare a ``mempalace.backends`` entry point instead.
+    Shares the exact same on-disk format and server process. ``detect()``
+    returns ``False`` so :func:`mempalace.backends.detect_backends_for_path`
+    does not report duplicate artifacts when both ``wormdb`` and ``wormwire``
+    entry points are registered.
+    """
+
+    name = "wormdb"
+
+    @classmethod
+    def detect(cls, path: str) -> bool:
+        return False
+
+
+def register() -> None:
+    """Make ``wormdb`` and ``wormwire`` selectable (``MEMPALACE_BACKEND=wormdb``).
+
+    Installed wheels declare the same names via ``mempalace.backends`` entry
+    points automatically.
     """
     from mempalace.backends import register as _register
 
     _register(WormWireBackend.name, WormWireBackend)
+    _register(WormDBBackend.name, WormDBBackend)
 
 
 if __name__ == "__main__":  # pragma: no cover - manual smoke test
