@@ -90,7 +90,7 @@ var endpoint_dir: []const u8 = "";
 /// The listener is bound: tell the process that started this one (stdout), then
 /// every other process that wants this data directory (endpoint.json). Neither
 /// is needed to serve, so a failure here is only logged.
-fn announce(port: u16) void {
+fn announce(_: ?*anyopaque, port: u16) void {
     const compat = wormdb.core.compat;
     var line_buf: [32]u8 = undefined;
     const line = std.fmt.bufPrint(&line_buf, "ready {d}\n", .{port}) catch unreachable;
