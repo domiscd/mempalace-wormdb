@@ -784,13 +784,15 @@ pub const Search = struct {
         const codes = self.codes.ptr;
         const factors = self.factors.ptr;
         const q_ptr = q.codes.ptr;
-        const q_lo = q.lo_codes;
         const q_bias = q.bias;
         const q_step = q.step;
         const q_reach = q.reach;
         const q_margin = q.margin;
 
-        if (q_lo) |lo_slice| {
+        // Only `prepare` under AVX-VNNI splits a query, and only there are the low
+        // codes what the kernels take (`i8`): elsewhere this block is not compiled.
+        if (comptime use_vnni) split: {
+            const lo_slice = q.lo_codes orelse break :split;
             // Split-i16 rare outlier-query path (still uses 4-row vpdpbusd!).
             const lo_ptr = lo_slice.ptr;
             if (self.rows) |rows| {
