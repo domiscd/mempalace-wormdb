@@ -697,17 +697,35 @@ pub const Collection = struct {
         }
     }
 
+    pub const Evacuated = struct {
+        moved: usize = 0,
+        /// Waiting for the lock, and holding it.
+        wait_ns: u64 = 0,
+        held_ns: u64 = 0,
+    };
+
     /// Have the store move the records this collection reads in place out of
-    /// the slabs it is emptying (`Store.markSparseSlabs`), and read them where
-    /// they are now. Returns how many moved.
-    pub fn evacuate(self: *Collection, store: *Store) !usize {
+    /// the slabs it is emptying (`ranges`, from `Store.markedRanges`), and read
+    /// them where they are now.
+    pub fn evacuate(self: *Collection, store: *Store, ranges: []const Store.SlabRange) !Evacuated {
+        const asked = compat.nowNs();
         self.lock.lock();
         defer self.lock.unlock();
-        if (!self.loaded) return 0;
+        const got = compat.nowNs();
+        const moved = try self.evacuateLocked(store, ranges);
+        return .{ .moved = moved, .wait_ns = @intCast(got - asked), .held_ns = @intCast(compat.nowNs() - got) };
+    }
+
+    fn evacuateLocked(self: *Collection, store: *Store, ranges: []const Store.SlabRange) !usize {
+        if (!self.loaded or ranges.len == 0) return 0;
         var moved: usize = 0;
         var key_buf: [MAX_KEY_LEN]u8 = undefined;
         for (self.rows.items, 0..) |*row, i| {
             if (!row.alive or (row.own_vec and row.own_blob)) continue;
+            // A row's vector and id are in the same record: where either is
+            // tells, without reading it, whether that record is being moved.
+            const at = if (!row.own_vec) @intFromPtr(self.vecs.items[i]) else @intFromPtr(row.blob.ptr);
+            if (!Store.inRanges(ranges, at)) continue;
             const id = row.id();
             const now = (try store.relocate(try recordKey(&key_buf, self.ns, id))) orelse continue;
             // The same bytes, somewhere else.

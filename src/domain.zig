@@ -204,26 +204,42 @@ pub var evacuate_at: usize = 64 << 20;
 /// 1 while an evacuation started by a write runs.
 var evacuating: std.atomic.Value(u32) = .init(0);
 
-/// Move the records left in mostly empty slabs, and free those slabs. Returns
-/// how many records moved. A write of its own: no slab is freed while records
-/// are moved and the index is pointed at where they went.
-pub fn evacuate(store: *Store) !usize {
-    if (comptime !can_evacuate) return 0;
+pub const Evacuated = struct {
+    slabs: usize = 0,
+    moved: usize = 0,
+    /// The longest a collection's lock was waited for, and held.
+    wait_ns: u64 = 0,
+    held_ns: u64 = 0,
+};
+
+/// Move the records left in mostly empty slabs, and free those slabs. A write
+/// of its own: no slab is freed while records are moved and the index is
+/// pointed at where they went.
+pub fn evacuate(store: *Store) !Evacuated {
+    var out: Evacuated = .{};
+    if (comptime !can_evacuate) return out;
     beginWrite();
     defer {
         endWrite();
         reclaimIfQuiet(store);
     }
-    if (store.markSparseSlabs() == 0) return 0;
+    out.slabs = store.markSparseSlabs();
+    if (out.slabs == 0) return out;
     defer store.unmarkSlabs();
-    var moved: usize = 0;
+    const ranges = try store.markedRanges(index.gpa);
+    defer index.gpa.free(ranges);
     // First the records the index reads in place, collection by collection
     // under its lock; then the rest, which nobody reads in place.
     const cols = try index.collectionsOf(store, index.gpa);
     defer index.gpa.free(cols);
-    for (cols) |col| moved += try col.evacuate(store);
-    moved += try store.evacuateMarked();
-    return moved;
+    for (cols) |col| {
+        const done = try col.evacuate(store, ranges);
+        out.moved += done.moved;
+        out.wait_ns = @max(out.wait_ns, done.wait_ns);
+        out.held_ns = @max(out.held_ns, done.held_ns);
+    }
+    out.moved += try store.evacuateMarked();
+    return out;
 }
 
 /// Last step of a write, with no lock held: if slabs of leftovers have added
@@ -245,9 +261,11 @@ fn evacuateInBackground(store: *Store) void {
     defer doneEvacuating();
     const compat = wormdb.core.compat;
     const started = compat.nowNs();
-    if (evacuate(store)) |moved| {
-        if (moved > 0) std.log.info("mempalace: {d} records moved out of mostly empty slabs in {d:.1} ms", .{
-            moved, @as(f64, @floatFromInt(compat.nowNs() - started)) / 1e6,
+    if (evacuate(store)) |done| {
+        if (done.slabs > 0) std.log.info("mempalace: {d} records moved out of {d} mostly empty slabs in {d:.1} ms (a collection lock waited for {d:.1} ms at most, held {d:.1} ms)", .{
+            done.moved,                                              done.slabs,
+            @as(f64, @floatFromInt(compat.nowNs() - started)) / 1e6, @as(f64, @floatFromInt(done.wait_ns)) / 1e6,
+            @as(f64, @floatFromInt(done.held_ns)) / 1e6,
         });
     } else |e| std.log.err("mempalace: could not empty sparse slabs: {s}", .{@errorName(e)});
 }
