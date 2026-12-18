@@ -137,6 +137,132 @@ fn durable(ctx: *Ctx) !void {
     if (durable_ack and ctx.store.config.sync_writes) try ctx.flushDurable();
 }
 
+// ---------------------------------------------------------------------------
+// Giving back the memory of records that left the store
+//
+// The index reads rows in place, out of the store's live slabs. A slab none
+// of whose records is in the store any more can be freed (`Store.reclaimSlabs`)
+// once nothing points into it. Readers point only at records that are in the
+// store: a row that is replaced points at its new record, and a deleted row at
+// zeros (`index.zerosFor`). A write points at a record it has just replaced
+// until it updates the row, under its collection's lock. So the slabs are
+// given back only when no write is under way; the first write that ends at a
+// quiet moment does it.
+// ---------------------------------------------------------------------------
+
+/// True when the engine frees what nothing holds any more (`Store.reclaimSlabs`).
+/// Without it every record ever written stays in memory until the server stops.
+pub const can_reclaim = @hasDecl(Store, "reclaimSlabs");
+
+var writes_under_way: std.atomic.Value(u32) = .init(0);
+/// Held to start a write, and to give slabs back: never both at once.
+var reclaim_lock: wormdb.core.compat.Mutex = .{};
+
+fn beginWrite() void {
+    reclaim_lock.lock();
+    _ = writes_under_way.fetchAdd(1, .acq_rel);
+    reclaim_lock.unlock();
+}
+
+fn endWrite() void {
+    _ = writes_under_way.fetchSub(1, .acq_rel);
+}
+
+/// Run `body`, a procedure that replaces or deletes records, as a write.
+fn asWrite(ctx: *Ctx, comptime body: anytype) !Ctx.Result {
+    beginWrite();
+    const result = body(ctx);
+    endWrite();
+    reclaimIfQuiet(ctx.store);
+    evacuateIfSparse(ctx.store);
+    return result;
+}
+
+/// Give back the slabs no record holds, unless a write is under way or
+/// someone else is at it.
+fn reclaimIfQuiet(store: *Store) void {
+    if (comptime !can_reclaim) return;
+    if (!reclaim_lock.tryLock()) return;
+    defer reclaim_lock.unlock();
+    if (writes_under_way.load(.acquire) != 0) return;
+    _ = store.reclaimSlabs();
+}
+
+// A slab is freed only once none of its records is in the store. Records that
+// stay, written among many that are replaced, would keep whole slabs of the
+// replaced ones in memory. So when slabs that are mostly such leftovers add up
+// to `evacuate_at`, the records left in them are moved into the slab being
+// filled (the same bytes: nothing is logged), and the slabs freed.
+
+/// True when the engine can move records out of mostly empty slabs.
+pub const can_evacuate = @hasDecl(Store, "markSparseSlabs");
+
+/// Bytes of replaced and deleted records, in slabs that also hold records
+/// still in the store, at which those records are moved out.
+pub var evacuate_at: usize = 64 << 20;
+
+/// 1 while an evacuation started by a write runs.
+var evacuating: std.atomic.Value(u32) = .init(0);
+
+/// Move the records left in mostly empty slabs, and free those slabs. Returns
+/// how many records moved. A write of its own: no slab is freed while records
+/// are moved and the index is pointed at where they went.
+pub fn evacuate(store: *Store) !usize {
+    if (comptime !can_evacuate) return 0;
+    beginWrite();
+    defer {
+        endWrite();
+        reclaimIfQuiet(store);
+    }
+    if (store.markSparseSlabs() == 0) return 0;
+    defer store.unmarkSlabs();
+    var moved: usize = 0;
+    // First the records the index reads in place, collection by collection
+    // under its lock; then the rest, which nobody reads in place.
+    const cols = try index.collectionsOf(store, index.gpa);
+    defer index.gpa.free(cols);
+    for (cols) |col| moved += try col.evacuate(store);
+    moved += try store.evacuateMarked();
+    return moved;
+}
+
+/// Last step of a write, with no lock held: if slabs of leftovers have added
+/// up, have them emptied by a thread of its own.
+fn evacuateIfSparse(store: *Store) void {
+    if (comptime !can_evacuate) return;
+    if (store.sparseSlabBytes() < evacuate_at) return;
+    if (retiring.load(.seq_cst)) return;
+    if (evacuating.swap(1, .seq_cst) != 0) return;
+    if (@import("builtin").single_threaded) {
+        _ = evacuate(store) catch {};
+        return doneEvacuating();
+    }
+    const thread = std.Thread.spawn(wormdb.core.compat.thread_start, evacuateInBackground, .{store}) catch return doneEvacuating();
+    thread.detach();
+}
+
+fn evacuateInBackground(store: *Store) void {
+    defer doneEvacuating();
+    const compat = wormdb.core.compat;
+    const started = compat.nowNs();
+    if (evacuate(store)) |moved| {
+        if (moved > 0) std.log.info("mempalace: {d} records moved out of mostly empty slabs in {d:.1} ms", .{
+            moved, @as(f64, @floatFromInt(compat.nowNs() - started)) / 1e6,
+        });
+    } else |e| std.log.err("mempalace: could not empty sparse slabs: {s}", .{@errorName(e)});
+}
+
+fn doneEvacuating() void {
+    evacuating.store(0, .seq_cst);
+    wormdb.core.compat.Futex.wake(&evacuating, std.math.maxInt(u32));
+}
+
+/// Returns once no evacuation started by a write is running. For whoever is
+/// about to take the store away.
+pub fn waitForEvacuation() void {
+    while (evacuating.load(.seq_cst) != 0) wormdb.core.compat.Futex.timedWait(&evacuating, 1, 1_000_000);
+}
+
 /// Last step of a write procedure: `result` was produced under the collection
 /// lock, which is released by now, so the wait for the fsync holds up neither
 /// readers nor other writers, and concurrent writers share one fsync.
@@ -334,7 +460,7 @@ const Item = struct {
 };
 
 fn mpUpsert(ctx: *Ctx) anyerror!Ctx.Result {
-    return acknowledged(ctx, try upsertLocked(ctx));
+    return acknowledged(ctx, try asWrite(ctx, upsertLocked));
 }
 
 fn upsertLocked(ctx: *Ctx) !Ctx.Result {
@@ -459,7 +585,7 @@ const Change = struct {
 };
 
 fn mpUpdate(ctx: *Ctx) anyerror!Ctx.Result {
-    return acknowledged(ctx, try updateLocked(ctx));
+    return acknowledged(ctx, try asWrite(ctx, updateLocked));
 }
 
 fn updateLocked(ctx: *Ctx) !Ctx.Result {
@@ -577,7 +703,9 @@ fn updateLocked(ctx: *Ctx) !Ctx.Result {
                 c.built.row.id_len = @intCast(c.id.len);
                 c.built.row.own_blob = true;
                 c.built.row.borrowed_rec = false;
-                if (has_vec) c.built.vec = try index.copyVector(c.vec);
+                // A vector the row reads in the record just replaced is copied
+                // too: that record's bytes may be given back (`reclaimIfQuiet`).
+                if (has_vec or !col.rows.items[c.idx].own_vec) c.built.vec = try index.copyVector(c.vec);
             }
         } else {
             try ctx.setDurable(try index.recordKey(&key_buf, col.ns, c.id), record.items);
@@ -1792,7 +1920,7 @@ fn mpTokens(ctx: *Ctx) anyerror!Ctx.Result {
 // ---------------------------------------------------------------------------
 
 fn mpDelete(ctx: *Ctx) anyerror!Ctx.Result {
-    return acknowledged(ctx, try deleteLocked(ctx));
+    return acknowledged(ctx, try asWrite(ctx, deleteLocked));
 }
 
 fn deleteLocked(ctx: *Ctx) !Ctx.Result {
@@ -1826,6 +1954,7 @@ fn deleteLocked(ctx: *Ctx) !Ctx.Result {
 
     var deleted: u32 = 0;
     var key_buf: [index.MAX_KEY_LEN]u8 = undefined;
+    if (targets.items.len > 0) _ = try index.zerosFor(col.dim);
     for (targets.items) |idx| {
         const row = &col.rows.items[idx];
         if (!row.alive) continue; // the same id listed twice
@@ -1957,7 +2086,7 @@ const KeyCollector = struct {
 };
 
 fn mpDrop(ctx: *Ctx) anyerror!Ctx.Result {
-    return acknowledged(ctx, try dropLocked(ctx));
+    return acknowledged(ctx, try asWrite(ctx, dropLocked));
 }
 
 fn dropLocked(ctx: *Ctx) !Ctx.Result {
@@ -1969,6 +2098,12 @@ fn dropLocked(ctx: *Ctx) !Ctx.Result {
     var collector = KeyCollector{ .alloc = ctx.allocator };
     try ctx.store.scanPrefixCallback(try index.namespacePrefix(&prefix_buf, col.ns), &collector, KeyCollector.onEntry);
     if (collector.failed) return error.OutOfMemory;
+    // Stopped part way, the index must not go on reading records that are
+    // gone: it is dropped, and read again from what is left.
+    errdefer {
+        col.clear();
+        col.loaded = false;
+    }
     for (collector.keys.items) |key| try ctx.deleteDurable(key);
     col.clear();
 
@@ -2009,6 +2144,14 @@ fn mpStats(ctx: *Ctx) anyerror!Ctx.Result {
         fold_while_running.floor(snapshotBytes(ctx.store))
     else
         0;
+    // The store's live slabs, over every collection: what they hold now, and
+    // what has been given back since the server started.
+    const slabs = if (comptime can_reclaim) ctx.store.slabStats() else Store.SlabStats{ .slabs = 0, .bytes = 0, .drained = 0, .sparse_bytes = 0, .reclaimed_bytes = 0 };
+    const slab_json = try std.fmt.allocPrint(
+        ctx.allocator,
+        "\"slab_reclaim\":{},\"slabs\":{d},\"slab_bytes\":{d},\"slabs_drained\":{d},\"slab_sparse_bytes\":{d},\"slab_bytes_reclaimed\":{d}",
+        .{ can_reclaim, slabs.slabs, slabs.bytes, slabs.drained, slabs.sparse_bytes, slabs.reclaimed_bytes },
+    );
     const text = try std.fmt.allocPrint(
         ctx.allocator,
         "{{\"exists\":{},\"count\":{d},\"dim\":{d},\"rows\":{d},\"dead\":{d},\"next_seq\":{d},\"writes\":{d}," ++
@@ -2018,7 +2161,7 @@ fn mpStats(ctx: *Ctx) anyerror!Ctx.Result {
             "\"durable_ack\":{},\"wal_checkpoint\":{},\"wal_bytes\":{d},\"scan_threads\":{d}," ++
             "\"fold_leaving_bytes\":{d},\"fold_running_bytes\":{d}," ++
             "\"stable_writes\":{},\"subspace_ready\":{},\"subspace_bytes\":{d}," ++
-            "\"lexical_ready\":{},\"lexical_terms\":{d},\"lexical_postings\":{d},\"lexical_bytes\":{d}}}",
+            "\"lexical_ready\":{},\"lexical_terms\":{d},\"lexical_postings\":{d},\"lexical_bytes\":{d},{s}}}",
         .{
             col.exists,                     col.liveCount(),
             col.dim,                        col.rows.items.len,
@@ -2035,7 +2178,7 @@ fn mpStats(ctx: *Ctx) anyerror!Ctx.Result {
             index.stable_writes,            col.sub.ready,
             subspace_bytes,                 col.lex.ready,
             col.lex.termCount(),            col.lex.live,
-            lexical_bytes,
+            lexical_bytes,                  slab_json,
         },
     );
     return .{ .value = text };
@@ -2393,6 +2536,8 @@ const Harness = struct {
         // A fold a write started still reads this store; and the next store is
         // another snapshot.
         waitForFold();
+        waitForEvacuation();
+        evacuate_at = 64 << 20;
         snapshot_bytes.store(SIZE_UNKNOWN, .release);
         fold_again_at.store(0, .monotonic);
         fold_when_leaving = .leaving;
@@ -3787,4 +3932,226 @@ test {
     _ = pool;
     _ = stamp;
     _ = subspace;
+}
+
+test "rows written over and over give back the memory of their old records" {
+    if (!can_reclaim or !index.stable_writes) return error.SkipZigTest;
+    const h = try Harness.create();
+    defer h.destroy();
+
+    const dim = 384;
+    const n = 200;
+    const T = struct {
+        /// Row `i`'s vector in round `round`: never zero, and no two alike.
+        fn vector(i: usize, round: usize) [dim]f32 {
+            var prng = std.Random.DefaultPrng.init(i * 1000 + round);
+            const random = prng.random();
+            var v: [dim]f32 = undefined;
+            for (&v) |*x| x.* = random.floatNorm(f32);
+            v[i % dim] += 8;
+            return v;
+        }
+
+        fn rows(hh: *Harness, first: usize, last: usize, round: usize) ![]const u8 {
+            var w = codec.Writer.init(hh.arena.allocator());
+            try w.int(u32, @intCast(last - first));
+            try w.int(u32, dim);
+            var doc: [1024]u8 = @splat('d');
+            for (first..last) |i| {
+                var buf: [32]u8 = undefined;
+                try w.blob(try std.fmt.bufPrint(&buf, "r{d}", .{i}));
+                try w.blob(try std.fmt.bufPrint(&buf, "{{\"round\":{d}}}", .{round}));
+                doc[0] = @intCast('a' + round % 26);
+                try w.blob(&doc);
+                try w.floats(&vector(i, round));
+            }
+            return w.slice();
+        }
+
+        /// The one row nearest to `vec`, which must be `id`, at no distance.
+        fn expectAt(hh: *Harness, vec: []const f32, id: []const u8) !void {
+            var r = codec.Reader.init(try hh.value(mpQuery, &.{ "b", "0", "1", "", "", try hh.queries(dim, &.{vec}) }));
+            _ = try r.int(u32);
+            _ = try r.int(u32);
+            try testing.expectEqual(@as(u32, 1), try r.int(u32));
+            try testing.expectEqualStrings(id, try r.blob());
+            const distance: f32 = @bitCast(try r.int(u32));
+            try testing.expect(distance < 1e-5);
+        }
+    };
+    const min_rows = coarse.min_rows;
+    defer coarse.min_rows = min_rows;
+    // Every query reads every row's place, deleted ones included.
+    coarse.min_rows = std.math.maxInt(usize);
+
+    _ = try h.value(mpOpen, &.{ "b", "1" });
+    // A round is n records of about 2.6 KB, half a megabyte: thirty of them
+    // would be 16 MB of slabs if nothing were given back.
+    const rounds = 30;
+    for (0..rounds) |round| {
+        _ = try h.value(mpUpsert, &.{ "b", "upsert", try T.rows(h, 0, n, round) });
+        _ = h.arena.reset(.retain_capacity);
+    }
+    const slabs = h.store.slabStats();
+    try testing.expect(slabs.reclaimed_bytes > 8 << 20);
+    try testing.expect(slabs.bytes < 8 << 20);
+    try testing.expectEqual(@as(usize, 0), slabs.drained);
+
+    // Every row reads its last record.
+    for ([_]usize{ 0, 1, 77, 199 }) |i| {
+        var buf: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "r{d}", .{i});
+        try T.expectAt(h, &T.vector(i, rounds - 1), id);
+        const got = try h.whole("b", id);
+        try testing.expectEqual(@as(u8, 'a' + (rounds - 1) % 26), got.doc[0]);
+        try testing.expectEqualStrings("{\"round\":29}", got.meta);
+        _ = h.arena.reset(.retain_capacity);
+    }
+
+    // Half of the rows go; the other half is written over until no slab holds
+    // a record of the first half any more, and those slabs are freed.
+    var w = codec.Writer.init(h.arena.allocator());
+    try w.int(u32, n / 2);
+    for (0..n / 2) |i| {
+        var buf: [32]u8 = undefined;
+        try w.blob(try std.fmt.bufPrint(&buf, "r{d}", .{i * 2}));
+    }
+    var del = codec.Reader.init(try h.value(mpDelete, &.{ "b", "", w.slice() }));
+    try testing.expectEqual(@as(u32, n / 2), try del.int(u32));
+    const reclaimed_before = h.store.slabStats().reclaimed_bytes;
+    for (rounds..rounds + 10) |round| {
+        var batch: codec.Writer = codec.Writer.init(h.arena.allocator());
+        try batch.int(u32, n / 2);
+        try batch.int(u32, dim);
+        var doc: [1024]u8 = @splat('e');
+        for (0..n / 2) |k| {
+            const i = k * 2 + 1;
+            var buf: [32]u8 = undefined;
+            try batch.blob(try std.fmt.bufPrint(&buf, "r{d}", .{i}));
+            try batch.blob("{\"round\":1}");
+            try batch.blob(&doc);
+            try batch.floats(&T.vector(i, round));
+        }
+        _ = try h.value(mpUpsert, &.{ "b", "upsert", batch.slice() });
+        _ = h.arena.reset(.retain_capacity);
+    }
+    try testing.expect(h.store.slabStats().reclaimed_bytes > reclaimed_before);
+
+    // A full scan reads the places of the deleted rows, whose records are freed
+    // by now: each place is the index's own copy, zeros, or the store's bytes.
+    {
+        const col = try index.acquire(&h.store, "b");
+        try col.lockShared(&h.store);
+        defer col.lock.unlockShared();
+        const zeros = try index.zerosFor(dim);
+        try testing.expectEqual(@as(usize, n / 2), col.dead);
+        for (col.rows.items, 0..) |row, i| {
+            if (row.own_vec) continue;
+            const place = col.vecs.items[i];
+            if (row.alive) {
+                try testing.expect(h.store.isStable(std.mem.sliceAsBytes(col.vector(i))));
+            } else {
+                try testing.expect(place == zeros);
+            }
+        }
+    }
+    try T.expectAt(h, &T.vector(51, rounds + 9), "r51");
+    var r = codec.Reader.init(try h.value(mpQuery, &.{ "b", "0", "1000", "", "", try h.queries(dim, &.{&T.vector(3, rounds + 9)}) }));
+    _ = try r.int(u32);
+    _ = try r.int(u32);
+    try testing.expectEqual(@as(u32, n / 2), try r.int(u32));
+    for (0..n / 2) |_| {
+        const id = try r.blob();
+        const at = try std.fmt.parseInt(usize, id[1..], 10);
+        try testing.expect(at % 2 == 1);
+        _ = try r.int(u32);
+    }
+}
+
+test "rows that stay among rows written over are moved, and the slabs they kept freed" {
+    if (!can_evacuate or !index.stable_writes) return error.SkipZigTest;
+    const h = try Harness.create();
+    defer h.destroy();
+    evacuate_at = 1 << 20;
+
+    const dim = 384;
+    const n = 200;
+    const T = struct {
+        fn vector(id: []const u8) [dim]f32 {
+            var prng = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(0, id));
+            const random = prng.random();
+            var v: [dim]f32 = undefined;
+            for (&v) |*x| x.* = random.floatNorm(f32);
+            return v;
+        }
+
+        /// Every row once more, and in each batch of 50 a row that is never written again.
+        fn round(hh: *Harness, r: usize) ![]const u8 {
+            var w = codec.Writer.init(hh.arena.allocator());
+            try w.int(u32, n + n / 50);
+            try w.int(u32, dim);
+            const doc: [1024]u8 = @splat('d');
+            for (0..n) |i| {
+                var buf: [32]u8 = undefined;
+                const id = if (i % 50 == 0 and r > 0)
+                    try std.fmt.bufPrint(&buf, "kept{d}_{d}", .{ r, i })
+                else
+                    try std.fmt.bufPrint(&buf, "r{d}", .{i});
+                try w.blob(id);
+                try w.blob("{}");
+                try w.blob(&doc);
+                const v = vector(id);
+                try w.floats(&v);
+                if (i % 50 == 0) {
+                    const again = try std.fmt.bufPrint(&buf, "r{d}", .{i});
+                    try w.blob(again);
+                    try w.blob("{}");
+                    try w.blob(&doc);
+                    try w.floats(&vector(again));
+                }
+            }
+            return w.slice();
+        }
+    };
+
+    _ = try h.value(mpOpen, &.{ "b", "1" });
+    const rounds = 30;
+    for (0..rounds) |r| {
+        _ = try h.value(mpUpsert, &.{ "b", "upsert", try T.round(h, r) });
+        _ = h.arena.reset(.retain_capacity);
+    }
+    waitForEvacuation();
+    _ = try evacuate(&h.store);
+
+    // About 16 MB written, a twentieth of it rows that stay: what is held is
+    // about what is in the store, not what was written.
+    const slabs = h.store.slabStats();
+    try testing.expect(slabs.bytes < 8 << 20);
+    try testing.expect(slabs.sparse_bytes < 1 << 20);
+    try testing.expect(slabs.reclaimed_bytes > 8 << 20);
+
+    // Every row the index reads in place is in the store's bytes, and found where it is.
+    const col = try index.acquire(&h.store, "b");
+    {
+        try col.lockShared(&h.store);
+        defer col.lock.unlockShared();
+        for (col.rows.items, 0..) |row, i| {
+            if (!row.alive or row.own_vec) continue;
+            try testing.expect(h.store.isStable(std.mem.sliceAsBytes(col.vector(i))));
+            if (!row.own_blob) try testing.expect(h.store.isStable(row.id()));
+            try testing.expectEqual(@as(u32, @intCast(i)), col.by_id.get(row.id()).?);
+        }
+    }
+    for ([_][]const u8{ "kept1_0", "kept7_150", "kept29_100", "r3", "r199" }) |id| {
+        const vec = T.vector(id);
+        var r = codec.Reader.init(try h.value(mpQuery, &.{ "b", "3", "1", "", "", try h.queries(dim, &.{&vec}) }));
+        _ = try r.int(u32);
+        _ = try r.int(u32);
+        try testing.expectEqual(@as(u32, 1), try r.int(u32));
+        try testing.expectEqualStrings(id, try r.blob());
+        try testing.expect(@as(f32, @bitCast(try r.int(u32))) < 1e-5);
+        try testing.expectEqualStrings("{}", try r.blob());
+        try testing.expectEqual(@as(usize, 1024), (try r.blob()).len);
+        _ = h.arena.reset(.retain_capacity);
+    }
 }
