@@ -6,9 +6,10 @@ written in Zig as procedures compiled into a WormDB server binary, and a thin Py
 client that speaks WormWire to it.
 
 Experimental. It passes MemPalace's shared backend assertions and its own tests, but
-it is not wired into MemPalace, has been built and measured on Windows only, and needs
-engine changes that are still a pull request upstream
-([igorls/wormdb#104](https://github.com/igorls/wormdb/pull/104)).
+it is not wired into MemPalace, has been built and measured on Windows only, and
+builds against a fork branch of the engine: the changes of
+[igorls/wormdb#104](https://github.com/igorls/wormdb/pull/104) are upstream, the port
+to a Zig 0.18 development build and the performance work on top of them are not.
 
 ## How it fits together
 
@@ -30,7 +31,11 @@ engine changes that are still a pull request upstream
 
 ## Build
 
-Needs Zig 0.17.0 and git.
+Needs git and Zig `0.18.0-dev.1452+1261d08ff`, a development build
+(`https://ziglang.org/builds/zig-<arch>-<os>-0.18.0-dev.1452+1261d08ff.<zip|tar.xz>`).
+That is the build the engine was ported to and everything here was last built and
+tested with. Zig 0.17 does not compile the engine at this pin, and other 0.18
+development builds have not been tried.
 
 ```
 git clone https://github.com/domiscd/mempalace-wormdb
@@ -50,7 +55,7 @@ zig build test --summary all
 zig fmt --check src build.zig
 ```
 
-48 tests; `-Doptimize=ReleaseFast` and `-Dengine-kernel=true` are the other two
+53 tests; `-Doptimize=ReleaseFast` and `-Dengine-kernel=true` are the other two
 variants worth running.
 
 The Python tests need an interpreter that has `mempalace`, `numpy` and `pytest`, and
@@ -124,13 +129,20 @@ domain pays a TCP round trip.
 ## The engine
 
 `deps/wormdb` is a git submodule pinned to the WormDB commit this domain is built and
-tested against: WormDB `main` at `5e250f2` plus the seven commits of
-[igorls/wormdb#104](https://github.com/igorls/wormdb/pull/104), on the branch
-`mempalace-integration` of [domiscd/wormdb](https://github.com/domiscd/wormdb). Once
-they are upstream the submodule can point at `igorls/wormdb` again.
+tested against, on the branch `mempalace-zig18-perf` of
+[domiscd/wormdb](https://github.com/domiscd/wormdb). That branch is WormDB `main` at
+`5e250f2` plus:
 
-The server does not build without two of them (`ServerConfig.on_listening`, which is
-how it announces its port, and `compat.thread_start`). The others are detected at
+- the fourteen commits of [igorls/wormdb#104](https://github.com/igorls/wormdb/pull/104),
+  review fixes included. They are upstream since 7 December 2026.
+- a port of the engine to the Zig 0.18 development build named under "Build".
+- performance work in the server, the storage layer and the vector code.
+
+The port and the performance work are not upstream, so the submodule cannot point at
+`igorls/wormdb` yet.
+
+The server does not build without two of the #104 changes (`ServerConfig.on_listening`,
+which is how it announces its port, and `compat.thread_start`). The others are detected at
 compile time and the server works without them, with less: no durability barrier
 means a reply only says "queued" (`maintenance_state()["durable_ack"]` tells which
 server is running), no `Store.checkpoint` means the log cannot be shortened while the
