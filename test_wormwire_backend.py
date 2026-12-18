@@ -294,6 +294,55 @@ def test_data_and_dimension_survive_reopen(tmp_path):
         second.close()
 
 
+@pytest.mark.parametrize("cls", [mw.WormWireBackend, mw.WormDBBackend])
+def test_palace_reopens_under_the_name_it_was_created_with(cls, tmp_path, monkeypatch):
+    """MemPalace's own mismatch guard has to let a palace back in, under either name."""
+    from mempalace.backends import registry
+    from mempalace.backends.base import BackendMismatchError
+    from mempalace.palace import resolve_backend_name
+
+    for each in (mw.WormWireBackend, mw.WormDBBackend):
+        monkeypatch.setitem(registry._registry, each.name, each)
+    other = mw.WormDBBackend if cls is mw.WormWireBackend else mw.WormWireBackend
+    path = str(tmp_path)
+
+    assert resolve_backend_name(path, explicit=cls.name) == cls.name
+    first = cls()
+    try:
+        col = _col(first, tmp_path)
+        col.add(ids=["a"], documents=["one"], embeddings=[V])
+        assert col.maintenance_state()["backend"] == cls.name
+    finally:
+        first.close()
+
+    assert registry.detect_backends_for_path(path) == [cls.name]
+    assert resolve_backend_name(path, explicit=cls.name) == cls.name
+    assert resolve_backend_name(path) == cls.name
+    with pytest.raises(BackendMismatchError):
+        resolve_backend_name(path, explicit=other.name)
+
+    second = cls()
+    try:
+        col = _col(second, tmp_path, create=False)
+        assert col.get(include=["documents"]).documents == ["one"]
+    finally:
+        second.close()
+
+
+def test_marker_without_a_name_belongs_to_wormwire(tmp_path):
+    """Palaces from before the alias, and a marker that cannot be read."""
+    marker = tmp_path / mw.MARKER_FILENAME
+    assert not mw.WormWireBackend.detect(str(tmp_path))
+    assert not mw.WormDBBackend.detect(str(tmp_path))
+    for text in ('{"schema_version": 1}', '{"backend": "wormwire"}', "not json", "[]"):
+        marker.write_text(text, encoding="utf-8")
+        assert mw.WormWireBackend.detect(str(tmp_path)), text
+        assert not mw.WormDBBackend.detect(str(tmp_path)), text
+    marker.write_text('{"backend": "wormdb"}', encoding="utf-8")
+    assert mw.WormDBBackend.detect(str(tmp_path))
+    assert not mw.WormWireBackend.detect(str(tmp_path))
+
+
 def test_close_releases_and_further_calls_raise(tmp_path):
     backend = mw.WormWireBackend()
     col = _col(backend, tmp_path)

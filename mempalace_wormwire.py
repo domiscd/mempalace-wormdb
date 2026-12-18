@@ -1519,7 +1519,7 @@ class WormWireCollection(BaseCollection):
     def maintenance_state(self) -> dict:
         stats = json.loads(self._exec("mp_stats"))
         state = {
-            "backend": WormWireBackend.name,
+            "backend": self._backend.name,
             "row_count": stats["count"],
             "consistency_token": [stats["next_seq"], stats["writes"]],
             # False on an unpatched engine: a reply to a write then only means
@@ -1642,23 +1642,42 @@ class WormWireBackend(BaseBackend):
 
     @classmethod
     def detect(cls, path: str) -> bool:
-        return os.path.isfile(os.path.join(path, MARKER_FILENAME))
+        """Whether ``path`` holds a palace that was created under this class's name.
+
+        ``wormwire`` and ``wormdb`` share one on-disk format, and MemPalace
+        refuses a palace whose detected backend is not the selected one. So
+        each name answers only for the palaces whose marker carries it: a
+        palace is then detected under exactly one name, the one it reopens as.
+        """
+        return _marker_backend(path) == cls.name
 
 
 class WormDBBackend(WormWireBackend):
     """User-facing alias for :class:`WormWireBackend` (``--backend wormdb``).
 
-    Shares the exact same on-disk format and server process. ``detect()``
-    returns ``False`` so :func:`mempalace.backends.detect_backends_for_path`
-    does not report duplicate artifacts when both ``wormdb`` and ``wormwire``
-    entry points are registered.
+    Shares the exact same on-disk format and server process. A palace keeps
+    the name it was created under (see :meth:`WormWireBackend.detect`).
     """
 
     name = "wormdb"
 
-    @classmethod
-    def detect(cls, path: str) -> bool:
-        return False
+
+def _marker_backend(path: str) -> Optional[str]:
+    """The backend name in a palace's marker; ``None`` when there is no marker.
+
+    A marker that cannot be read, or that names anything but ``wormdb``,
+    counts as ``wormwire``: that was the only name before the alias existed.
+    """
+    marker = os.path.join(path, MARKER_FILENAME)
+    if not os.path.isfile(marker):
+        return None
+    try:
+        with open(marker, encoding="utf-8") as fh:
+            said = json.load(fh)
+    except (OSError, ValueError):
+        return WormWireBackend.name
+    named = said.get("backend") if isinstance(said, dict) else None
+    return WormDBBackend.name if named == WormDBBackend.name else WormWireBackend.name
 
 
 def register() -> None:
