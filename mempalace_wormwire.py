@@ -119,6 +119,7 @@ from __future__ import annotations
 
 import atexit
 import codecs
+import collections
 import hashlib
 import json
 import logging
@@ -525,7 +526,20 @@ def _server_binary() -> str:
 
 class _Link:
     """Everything this process knows about one server: where it is, the child
-    process if this process started it, and one connection per thread."""
+    process if this process started it, and the connections to it.
+
+    A request takes a connection nobody is using, or opens one, and puts it
+    back when the reply is read, so threads share connections instead of
+    owning one each. That matters to a server that gives every request a
+    thread of its own, as MemPalace's hub does: a connection per thread would
+    stay open after its thread ended, and each open connection holds one of
+    the server's workers until the server drops it as idle.
+    """
+
+    # Connections kept open between requests. More threads than this can talk
+    # to the server at once: the connections beyond it are closed when their
+    # request is done.
+    MAX_IDLE = 8
 
     def __init__(self, data_dir: Optional[str], host: str = "127.0.0.1", port: int = 0):
         self.data_dir = data_dir
@@ -533,9 +547,9 @@ class _Link:
         self.port = port
         self.proc: Optional[subprocess.Popen] = None
         self.closed = False
-        self._local = threading.local()
-        self._wires: list = []
-        self._lock = threading.Lock()
+        # Idle connections, most recently used last. A deque's append and pop
+        # are atomic, so taking and giving back need no lock.
+        self._idle: collections.deque = collections.deque()
         if data_dir is not None:
             self._attach()
 
@@ -638,44 +652,61 @@ class _Link:
 
     # -- requests ----------------------------------------------------------
 
-    def _wire(self) -> _Wire:
-        wire = getattr(self._local, "wire", None)
-        if wire is None:
-            wire = self._local.wire = _Wire(self.host, self.port)
-            with self._lock:
-                self._wires.append(wire)
-        return wire
+    def _take(self) -> _Wire:
+        try:
+            return self._idle.pop()
+        except IndexError:
+            return _Wire(self.host, self.port)
 
-    def _drop_wire(self) -> None:
-        wire = getattr(self._local, "wire", None)
-        if wire is not None:
+    def _give(self, wire: _Wire) -> None:
+        if self.closed or len(self._idle) >= self.MAX_IDLE:
             wire.close()
-            self._local.wire = None
+            return
+        self._idle.append(wire)
+        if self.closed:  # closed since the check: nobody will take it
+            self._drop_idle()
+
+    def _drop_idle(self) -> None:
+        while True:
+            try:
+                self._idle.pop().close()
+            except IndexError:
+                return
 
     def request_raw(self, frame: bytes):
         if self.closed:
             raise BackendClosedError("WormWireBackend has been closed")
+        wire = None
         try:
-            return self._wire().request_raw(frame)
+            wire = self._take()
+            reply = wire.request_raw(frame)
         except (OSError, struct.error):
-            self._drop_wire()
+            # The server went away (its owner closed it, or it was restarted),
+            # or it dropped this connection for sitting idle. The other idle
+            # connections are no younger, so they go too. Find the server or
+            # start it again and retry once on a new connection; every
+            # procedure but an `add` that already landed is safe to repeat.
+            if wire is not None:
+                wire.close()
+            self._drop_idle()
             if self.data_dir is not None:
                 self._attach()
-            return self._wire().request_raw(frame)
+            wire = _Wire(self.host, self.port)
+            try:
+                reply = wire.request_raw(frame)
+            except BaseException:
+                wire.close()
+                raise
+        except BaseException:
+            # Stopped part-way through a reply: the connection cannot be used again.
+            if wire is not None:
+                wire.close()
+            raise
+        self._give(wire)
+        return reply
 
     def request(self, command: int, payload: bytes):
-        if self.closed:
-            raise BackendClosedError("WormWireBackend has been closed")
-        try:
-            return self._wire().request(command, payload)
-        except (OSError, struct.error):
-            # The server went away (its owner closed it, or it was restarted).
-            # Find or start it again and retry once; every procedure but an
-            # `add` that already landed is safe to repeat.
-            self._drop_wire()
-            if self.data_dir is not None:
-                self._attach()
-            return self._wire().request(command, payload)
+        return self.request_raw(_FRAME.pack(command, len(payload)) + payload)
 
     def exec(self, name: str, *args) -> Optional[bytes]:
         code, payload = self.request_raw(_exec_frame(name, args))
@@ -717,10 +748,9 @@ class _Link:
             except (OSError, BackendError, struct.error) as exc:
                 logger.warning("wormdb server did not take the request to stop: %s", exc)
         self.closed = True
-        with self._lock:
-            wires, self._wires = self._wires, []
-        for wire in wires:
-            wire.close()
+        # A request another thread is in the middle of finishes, and its
+        # connection is closed when it comes back.
+        self._drop_idle()
         if proc is None or proc.poll() is not None:
             return
         if leaving:

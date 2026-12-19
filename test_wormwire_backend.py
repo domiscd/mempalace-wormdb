@@ -374,6 +374,100 @@ def test_concurrent_get_collection_across_palaces(backend, tmp_path):
     assert errors == []
 
 
+def _opened(monkeypatch) -> list:
+    """Every connection the client opens from here on."""
+    opened: list = []
+
+    class Counted(mw._Wire):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            opened.append(self)
+
+    monkeypatch.setattr(mw, "_Wire", Counted)
+    return opened
+
+
+def test_threads_that_come_and_go_share_connections(backend, tmp_path, monkeypatch):
+    # MemPalace's hub answers every request on a thread of its own. A
+    # connection per thread stayed open after its thread ended and held one of
+    # the server's 48 workers, so the 49th request waited half a minute for
+    # the server to drop one as idle.
+    col = _col(backend, tmp_path)
+    col.add(ids=["a"], documents=["one"], embeddings=[V])
+    opened = _opened(monkeypatch)
+    started = time.monotonic()
+    seen: list = []
+    for _ in range(60):
+        thread = threading.Thread(target=lambda: seen.append(col.count()))
+        thread.start()
+        thread.join()
+    assert seen == [1] * 60
+    assert time.monotonic() - started < 10
+    assert opened == []  # the connection the add left behind served them all
+
+
+def test_threads_at_once_get_a_connection_each_and_few_are_kept(backend, tmp_path, monkeypatch):
+    col = _col(backend, tmp_path)
+    ids = [f"d{n:03d}" for n in range(64)]
+    col.add(ids=ids, documents=[f"doc {i}" for i in ids], embeddings=[V] * len(ids))
+    opened = _opened(monkeypatch)
+    together = threading.Barrier(16)
+    errors: list = []
+
+    def work(n):
+        try:
+            together.wait(timeout=30)
+            for i in ids[n::16] * 5:
+                assert col.get(ids=[i], include=["documents"]).documents == [f"doc {i}"]
+                assert col.count() == len(ids)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    link = col._link
+    assert len(opened) <= 16
+    assert 1 <= len(link._idle) <= link.MAX_IDLE
+    still_open = [wire for wire in opened if wire.sock.fileno() != -1]
+    assert len(still_open) <= link.MAX_IDLE  # the rest were closed, not left behind
+
+
+def test_connection_the_server_dropped_is_replaced(backend, tmp_path, monkeypatch):
+    col = _col(backend, tmp_path)
+    col.add(ids=["a"], documents=["one"], embeddings=[V])
+    link = col._link
+    for _ in range(3):  # three idle connections, as after a burst
+        link._idle.append(mw._Wire(link.host, link.port))
+    for wire in link._idle:  # what the server's idle limit does to them
+        wire.sock.shutdown(socket.SHUT_RDWR)
+    opened = _opened(monkeypatch)
+    assert col.count() == 1
+    assert col.get(ids=["a"], include=["documents"]).documents == ["one"]
+    # One retry on a new connection, and the stale ones are not tried in turn.
+    assert len([wire for wire in opened if wire.sock.fileno() != -1]) == 1
+    assert len(link._idle) == 1
+
+
+def test_close_closes_the_connections_it_holds(tmp_path):
+    backend = mw.WormWireBackend()
+    col = _col(backend, tmp_path)
+    col.add(ids=["a"], documents=["one"], embeddings=[V])
+    link = col._link
+    held = list(link._idle)
+    assert held
+    backend.close()
+    assert all(wire.sock.fileno() == -1 for wire in held)
+    assert len(link._idle) == 0
+    late = mw._Wire.__new__(mw._Wire)  # a request that was under way comes back
+    late.sock = socket.socket()
+    link._give(late)
+    assert late.sock.fileno() == -1 and len(link._idle) == 0
+
+
 def test_embedder_identity_round_trip(backend, tmp_path):
     col = _col(backend, tmp_path)
     assert col.get_stored_embedder_identity() is None
