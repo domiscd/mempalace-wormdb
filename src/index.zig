@@ -76,6 +76,25 @@ fn dropVector(v: []f32) void {
     _ = vectors_held.fetchSub(1, .monotonic);
 }
 
+/// What the place of a deleted row reads instead of its record. The record has
+/// left the store, which may give its bytes back (`Store.reclaimSlabs`), and a
+/// scan of every row still reads every place. Grown when a longer one is
+/// needed and never freed, since places point at the one before.
+var zeros_lock: compat.Mutex = .{};
+var zeros: []const f32 = &.{};
+
+/// Zeros for `dim` floats, to be had without failing by `Collection.remove`.
+pub fn zerosFor(dim: usize) ![*]align(1) const f32 {
+    zeros_lock.lock();
+    defer zeros_lock.unlock();
+    if (zeros.len < dim) {
+        const more = try gpa.alloc(f32, @max(dim, 1024));
+        @memset(more, 0);
+        zeros = more;
+    }
+    return zeros.ptr;
+}
+
 pub const MAX_NS_LEN = 96;
 pub const MAX_ID_LEN = 1024;
 pub const MAX_KEY_LEN = MAX_NS_LEN + MAX_ID_LEN + 8;
@@ -480,11 +499,18 @@ pub const Collection = struct {
         self.factors.items[idx] = coarse.encode(self.vector(idx), self.inv_norms.items[idx], self.codes.items[idx * dim ..][0..dim]);
     }
 
-    /// The row's vector stays where it is until the row is squeezed out
-    /// (`compact`): a deleted row keeps its place, and its place a vector.
+    /// A deleted row keeps its place until it is squeezed out (`compact`), and
+    /// its place a vector: its own copy, or zeros (`zerosFor`, which the caller
+    /// has had for this collection's dimension) in place of the store's bytes.
     pub fn remove(self: *Collection, idx: u32) void {
         const row = &self.rows.items[idx];
         if (!row.alive) return;
+        if (!row.own_vec) {
+            zeros_lock.lock();
+            std.debug.assert(zeros.len >= self.dim);
+            self.vecs.items[idx] = zeros.ptr;
+            zeros_lock.unlock();
+        }
         _ = self.by_id.remove(row.id());
         row.free();
         self.factors.items[idx] = .gone;
@@ -669,6 +695,51 @@ pub const Collection = struct {
             }
             built.clear(gpa);
         }
+    }
+
+    pub const Evacuated = struct {
+        moved: usize = 0,
+        /// Waiting for the lock, and holding it.
+        wait_ns: u64 = 0,
+        held_ns: u64 = 0,
+    };
+
+    /// Have the store move the records this collection reads in place out of
+    /// the slabs it is emptying (`ranges`, from `Store.markedRanges`), and read
+    /// them where they are now.
+    pub fn evacuate(self: *Collection, store: *Store, ranges: []const Store.SlabRange) !Evacuated {
+        const asked = compat.nowNs();
+        self.lock.lock();
+        defer self.lock.unlock();
+        const got = compat.nowNs();
+        const moved = try self.evacuateLocked(store, ranges);
+        return .{ .moved = moved, .wait_ns = @intCast(got - asked), .held_ns = @intCast(compat.nowNs() - got) };
+    }
+
+    fn evacuateLocked(self: *Collection, store: *Store, ranges: []const Store.SlabRange) !usize {
+        if (!self.loaded or ranges.len == 0) return 0;
+        var moved: usize = 0;
+        var key_buf: [MAX_KEY_LEN]u8 = undefined;
+        for (self.rows.items, 0..) |*row, i| {
+            if (!row.alive or (row.own_vec and row.own_blob)) continue;
+            // A row's vector and id are in the same record: where either is
+            // tells, without reading it, whether that record is being moved.
+            const at = if (!row.own_vec) @intFromPtr(self.vecs.items[i]) else @intFromPtr(row.blob.ptr);
+            if (!Store.inRanges(ranges, at)) continue;
+            const id = row.id();
+            const now = (try store.relocate(try recordKey(&key_buf, self.ns, id))) orelse continue;
+            // The same bytes, somewhere else.
+            const rec = decodeRecord(now.value).?;
+            if (!row.own_vec) self.vecs.items[i] = rec.vector.ptr;
+            if (!row.own_blob) {
+                const new_id = now.key[now.key.len - id.len ..];
+                // The map's key is the id the row read in the old record.
+                self.by_id.getKeyPtr(id).?.* = new_id;
+                row.blob = new_id;
+            }
+            moved += 1;
+        }
+        return moved;
     }
 
     /// Squeeze out deleted rows once they are the majority, keeping order.
@@ -1248,6 +1319,22 @@ pub fn acquire(store: *Store, ns: []const u8) !*Collection {
     col.* = .{ .ns = owned_ns };
     try registry.put(gpa, owned_key, col);
     return col;
+}
+
+/// The collections of `store` the registry holds, in a slice of `a`'s.
+/// Collections are only ever freed by `resetAll`.
+pub fn collectionsOf(store: *Store, a: std.mem.Allocator) ![]*Collection {
+    var prefix_buf: [32]u8 = undefined;
+    const prefix = try std.fmt.bufPrint(&prefix_buf, "{x}/", .{@intFromPtr(store)});
+    registry_lock.lockShared();
+    defer registry_lock.unlockShared();
+    var list: std.ArrayList(*Collection) = .empty;
+    errdefer list.deinit(a);
+    var it = registry.iterator();
+    while (it.next()) |e| {
+        if (std.mem.startsWith(u8, e.key_ptr.*, prefix)) try list.append(a, e.value_ptr.*);
+    }
+    return list.toOwnedSlice(a);
 }
 
 /// Drop every index. For tests, where stores come and go at the same address.

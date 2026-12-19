@@ -227,6 +227,7 @@ pub fn main(init: std.process.Init) !void {
     defer store.deinit();
     // A fold a write started reads the store: let it finish first.
     defer mempalace.waitForFold();
+    defer mempalace.waitForEvacuation();
     if (args.wal_max_mb != 0) mempalace.fold_while_running = .fixed(@as(u64, args.wal_max_mb) << 20);
     const store_ms = @as(f64, @floatFromInt(wormdb.core.compat.nowNs() - locked)) / 1e6;
     const waited_ms = @as(f64, @floatFromInt(locked - started)) / 1e6;
