@@ -67,7 +67,7 @@ ruff check . && ruff format --check .
 python kill_check.py
 ```
 
-55 tests. Every test palace gets its own server, and `conftest.py` redirects HOME so
+58 tests. Every test palace gets its own server, and `conftest.py` redirects HOME so
 no real palace is touched. The tests run MemPalace's shared backend assertions, which
 live in MemPalace's source tree (`tests/_backend_conformance.py`), not in its wheel:
 they are found beside an editable or source install of `mempalace`, in a `mempalace`
@@ -76,19 +76,38 @@ checkout next to this one, or where `MEMPALACE_WORMDB_CONFORMANCE` points.
 `kill_check.py` files 3,000 drawers, kills the server the moment the last reply
 arrives, and counts what a fresh server finds.
 
-## Trying it with MemPalace
+## Using it with MemPalace
 
-There is no plugin entry point yet. With this directory on `sys.path`:
+The package declares two `mempalace.backends` entry points, `wormdb` and `wormwire`.
+They are two names for one backend and one on-disk format. A palace keeps the name it
+was created under: opened under the other name, MemPalace refuses it as a mismatch.
+
+The package is not on PyPI. Build the server as above, pack a wheel that carries it,
+and install that wheel into the environment that runs MemPalace:
+
+```
+python tools/build_wheel.py
+pip install dist/mempalace_wormdb-0.2.0-py3-none-win_amd64.whl
+```
+
+Then `MEMPALACE_BACKEND=wormdb`, or `"backend": "wormdb"` in
+`~/.mempalace/config.json`, selects it for a new palace path. A path that
+already holds another backend's files is refused by the same mismatch guard.
+
+The server in a wheel is built for the CPU of the machine that built it unless
+`zig build` is given a target (`-Dcpu=x86_64_v3` is what the release workflow uses).
+
+Without installing, with this directory on `sys.path`:
 
 ```python
 import mempalace_wormwire
 
-mempalace_wormwire.register()  # then MEMPALACE_BACKEND=wormwire selects it
+mempalace_wormwire.register()  # then MEMPALACE_BACKEND=wormdb selects it
 ```
 
 | Variable | Meaning |
 |---|---|
-| `MEMPALACE_WORMDB_SERVER` | Path to the server binary. Default: `zig-out/bin` beside the module. |
+| `MEMPALACE_WORMDB_SERVER` | Path to the server binary. Default: the one an installed wheel carries, else `zig-out/bin` beside the module. |
 | `MEMPALACE_WORMDB_URL` | `host:port` of one shared server for every palace, instead of one server per palace. |
 | `MEMPALACE_WORMDB_SYNC` | `0` starts managed servers with `--no-sync`: replies do not wait for fsync. |
 | `MEMPALACE_WORMDB_SCAN_THREADS` | Threads one large scan may use (1 = serial). |
@@ -150,11 +169,13 @@ server runs, and no `Store.inSnapshot` means the index copies every vector.
 
 ## Known limits
 
-- Windows only so far: neither the domain nor the client has been run on Linux or
-  macOS.
+- Windows is the platform this is built and measured on. On Linux the tests pass
+  (Ubuntu under WSL), but only with the engine's libsodium link turned off, for which
+  `build.zig` has no option yet, and a Debug build for a CPU with AVX-VNNI fails in
+  Zig's own backend. macOS has not been tried.
 - Vector search is an exact scan. There is no approximate index.
-- Not a MemPalace plugin yet (`register()` has to be called), and not part of
-  MemPalace's own test runs.
+- Not on PyPI, and MemPalace has no `wormdb` extra: the wheel is built and installed
+  by hand. Not part of MemPalace's own test runs.
 - On Windows about one fold in 150 that replaces a snapshot written a second earlier
   waits two to three seconds in the rename. Reads and writes carry on; a server told
   to stop in that time waits.

@@ -102,7 +102,8 @@ def build_wheel(binary: Path, plat_tag: str, out_dir: Path) -> Path:
         for arcname, payload, mode in entries:
             zi = zipfile.ZipInfo(arcname)
             zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = (mode & 0xFFFF) << 16
+            # S_IFREG has to be set, or pip leaves the server non-executable.
+            zi.external_attr = (0o100000 | mode) << 16
             zf.writestr(zi, payload)
             h, size = _hash_record(payload)
             record_lines.append(f"{arcname},{h},{size}")
@@ -111,7 +112,7 @@ def build_wheel(binary: Path, plat_tag: str, out_dir: Path) -> Path:
         record_lines.append(f"{record_arcname},,")
         zi = zipfile.ZipInfo(record_arcname)
         zi.compress_type = zipfile.ZIP_DEFLATED
-        zi.external_attr = (0o644 & 0xFFFF) << 16
+        zi.external_attr = (0o100000 | 0o644) << 16
         zf.writestr(zi, ("\n".join(record_lines) + "\n").encode("utf-8"))
 
     return wheel_path
