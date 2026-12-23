@@ -55,7 +55,7 @@ zig build test --summary all
 zig fmt --check src build.zig
 ```
 
-53 tests; `-Doptimize=ReleaseFast` and `-Dengine-kernel=true` are the other two
+55 tests; `-Doptimize=ReleaseFast` and `-Dengine-kernel=true` are the other two
 variants worth running.
 
 The Python tests need an interpreter that has `mempalace`, `numpy` and `pytest`, and
@@ -67,7 +67,7 @@ ruff check . && ruff format --check .
 python kill_check.py
 ```
 
-58 tests. Every test palace gets its own server, and `conftest.py` redirects HOME so
+62 tests. Every test palace gets its own server, and `conftest.py` redirects HOME so
 no real palace is touched. The tests run MemPalace's shared backend assertions, which
 live in MemPalace's source tree (`tests/_backend_conformance.py`), not in its wheel:
 they are found beside an editable or source install of `mempalace`, in a `mempalace`
